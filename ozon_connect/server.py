@@ -1,8 +1,12 @@
-"""HTTP для проверки контейнера. Других маршрутов нет."""
+"""HTTP для проверки контейнера. Других маршрутов нет.
+
+При OZON_FBS_ENABLED=1 рядом с HTTP крутится опрос FBS. Сам обработчик базу не открывает.
+"""
 
 from __future__ import annotations
 
 import json
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -19,6 +23,7 @@ def ready_body(settings: Settings) -> dict:
         "external_writes": "blocked",
         "catalog_import": "off",
         "database": "not_opened",
+        "observer": "fbs-5m" if settings.fbs_enabled else "off",
         "accounts": [account.id for account in settings.accounts],
     }
 
@@ -29,11 +34,26 @@ def make_server(settings: Settings, host: str, port: int) -> ThreadingHTTPServer
 
 
 def serve(settings: Settings, host: str | None = None) -> None:
+    from ozon_connect.observe import INTERVAL, observe_loop
+
+    stop = threading.Event()
+    worker = None
+    if settings.fbs_enabled:
+        worker = threading.Thread(
+            target=observe_loop,
+            args=(settings, stop, INTERVAL),
+            name="ozon-fbs",
+            daemon=True,
+        )
+        worker.start()
     httpd = make_server(settings, host or settings.host, settings.port)
     try:
         httpd.serve_forever()
     finally:
+        stop.set()
         httpd.server_close()
+        if worker is not None:
+            worker.join(timeout=1)
 
 
 def _handler(settings: Settings):

@@ -1,0 +1,101 @@
+"""Сверка имён маршрута со справочником МойСклад. Только чтение, UUID сохраняется у нас."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import datetime
+
+from ozon_connect.fbs_policy import DELIVERED_STATE
+
+_UUID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_PATHS = {
+    "organization": "entity/organization",
+    "project": "entity/project",
+    "store": "entity/store",
+}
+
+
+def match_named(rows: list[dict], name: str) -> tuple[str, str]:
+    found: list[str] = []
+    for row in rows:
+        if row.get("name") != name:
+            continue
+        ident = row.get("id")
+        if isinstance(ident, str) and _UUID.fullmatch(ident) and ident not in found:
+            found.append(ident)
+    if len(found) == 1:
+        return found[0], "matched"
+    if not found:
+        return "", "missing"
+    return "", "ambiguous"
+
+
+async def _named(ms, path: str, name: str) -> list[dict]:
+    if not name or ";" in name:
+        return []
+    rows: list[dict] = []
+    async for row in ms.iterate(path, limit=100, filter=f"name={name}"):
+        rows.append(row)
+        if len([item for item in rows if item.get("name") == name]) > 1:
+            break
+    return rows
+
+
+async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
+    rows: list[dict] = []
+    meta = await ms.metadata("customerorder")
+    states = meta.get("states") if isinstance(meta, dict) else None
+    state_uuid, state_status = match_named(states if isinstance(states, list) else [], DELIVERED_STATE)
+    for account in accounts:
+        names = {
+            "organization": [account.route.organization],
+            "project": [account.route.project],
+            "store": [account.route.store, *(store for _, store in account.route.warehouse_stores)],
+        }
+        for role, path in _PATHS.items():
+            seen: set[str] = set()
+            for name in names[role]:
+                if name in seen:
+                    continue
+                seen.add(name)
+                uuid, status = match_named(await _named(ms, path, name), name)
+                rows.append(_row(account.id, role, name, uuid, status, checked_at))
+        rows.append(_row(account.id, "customerorder_state", DELIVERED_STATE, state_uuid, state_status, checked_at))
+    return rows
+
+
+def check_directories(settings, store, moment: datetime, ms=None) -> str:
+    if ms is None and not settings.moysklad_token:
+        return "МойСклад не проверялся: нет OZON_MOYSKLAD_TOKEN"
+    if not settings.accounts:
+        return "МойСклад не проверялся: кабинет не задан"
+    if ms is None:
+        from hub.moysklad.client import MoySklad
+
+        ms = MoySklad(settings.moysklad_token, rps=settings.moysklad_rps)
+    checked_at = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = asyncio.run(collect_directory(ms, settings.accounts, checked_at))
+    store.save_directory(rows)
+    return format_directory(rows)
+
+
+def format_directory(rows: list[dict]) -> str:
+    lines = ["Справочник МойСклад, только чтение:"]
+    for row in rows:
+        uuid = row["uuid"] if row["status"] == "matched" else "-"
+        lines.append(f"  {row['account_id']}\t{row['role']}\t{row['name'] or '-'}\t{row['status']}\t{uuid}")
+    return "\n".join(lines)
+
+
+def _row(account_id: str, role: str, name: str, uuid: str, status: str, checked_at: str) -> dict:
+    return {
+        "account_id": account_id,
+        "role": role,
+        "name": name,
+        "uuid": uuid,
+        "status": status,
+        "checked_at": checked_at,
+    }

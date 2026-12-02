@@ -47,7 +47,12 @@ def run_fbs_report(settings: Settings, account: str | None = None, limit: int = 
         rows = [dict(row) for row in store.fbs_history(account or None)]
         snapshots = [dict(row) for row in store.postings(account or None)]
         counts = store.fbs_counts()
-        return f"Очередь held: {counts['inbox']}\n" + format_fbs(rows, snapshots, limit)
+        directory = [dict(row) for row in store.directory(account or None)]
+        return (
+            f"Очередь held: {counts['inbox']}\n"
+            + format_fbs(rows, snapshots, limit)
+            + format_directory(directory)
+        )
     finally:
         store.close()
 
@@ -111,6 +116,16 @@ def format_fbs(rows: list[dict], snapshots: list[dict], limit: int) -> str:
             lines.append(f"    комментарий: {row['loss_comment']}")
     lines.append("")
     return "\n".join(lines)
+
+
+def format_directory(rows: list[dict]) -> str:
+    if not rows:
+        return "Справочник МойСклад ещё не сверялся.\n"
+    lines = ["Справочник МойСклад:"]
+    for row in rows:
+        uuid = row["uuid"] if row["status"] == "matched" else "-"
+        lines.append(f"  {row['account_id']}\t{row['role']}\t{row['name'] or '-'}\t{row['status']}\t{uuid}")
+    return "\n".join(lines) + "\n"
 
 
 def load_compare_file(path: str) -> list:

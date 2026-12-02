@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_policy import classify, loss_plan
@@ -82,10 +83,12 @@ def parse_push(body: object) -> tuple[str, dict | None]:
     return "event", row
 
 
-def poll_row(account_id: str, posting: dict) -> dict:
+def poll_row(account_id: str, posting: dict, message_type: str = "POLL_SNAPSHOT") -> dict:
     """Снимок списка v4. Имя покупателя и сырой ответ не входят в строку."""
+    if not re.fullmatch(r"[A-Z_]{1,40}", message_type):
+        raise OzonError("тип снимка FBS задан неверно", "FBS")
     number = _text(posting.get("posting_number"), "posting_number")
-    row = _blank(number, "poll", "POLL_SNAPSHOT")
+    row = _blank(number, "poll", message_type)
     row["account_id"] = account_id
     row["status"] = _text(posting.get("status"), "status")
     row["substatus"] = _optional(posting.get("substatus"), "substatus")

@@ -61,6 +61,11 @@ def post_fbs_list(client_id: str, api_key: str, body: dict) -> dict:
     return _post(client_id, api_key, "/v4/posting/fbs/list", body)
 
 
+def post_fbs_unfulfilled(client_id: str, api_key: str, body: dict) -> dict:
+    """Только POST /v4/posting/fbs/unfulfilled/list. v3 с 31.08.2026 отключён."""
+    return _post(client_id, api_key, "/v4/posting/fbs/unfulfilled/list", body)
+
+
 def _post(client_id: str, api_key: str, path: str, body: dict) -> dict:
     payload = json.dumps(body).encode()
     request = urllib.request.Request(

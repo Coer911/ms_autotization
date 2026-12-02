@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
+from ozon_connect.errors import OzonError
 from ozon_connect.fbs_policy import placement
 from ozon_connect.mapping import Audit, Link, candidates_blob, candidates_from_blob, skus_blob, skus_from_blob
 
@@ -136,6 +138,17 @@ CREATE TABLE IF NOT EXISTS fbs_poll_watermark (
     covered_until TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ms_directory (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    role TEXT NOT NULL,
+    name TEXT NOT NULL COLLATE BINARY,
+    uuid TEXT NOT NULL,
+    status TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, role, name),
+    CHECK (role IN ('organization', 'project', 'store', 'customerorder_state')),
+    CHECK (status IN ('matched', 'missing', 'ambiguous'))
+);
 """
 
 
@@ -150,7 +163,7 @@ class Store:
         self.conn.executescript(_SCHEMA)
         self.conn.executemany(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-            ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue")),
+            ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory")),
         )
         self.conn.commit()
 
@@ -452,6 +465,73 @@ class Store:
         inbox = self.conn.execute("SELECT COUNT(*) FROM fbs_inbox").fetchone()[0]
         history = self.conn.execute("SELECT COUNT(*) FROM fbs_status_history").fetchone()[0]
         return {"inbox": int(inbox), "history": int(history)}
+
+    def save_directory(self, rows: list[dict]) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.executemany(
+                """
+                INSERT INTO ms_directory (account_id, role, name, uuid, status, checked_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, role, name) DO UPDATE SET
+                    uuid = excluded.uuid,
+                    status = excluded.status,
+                    checked_at = excluded.checked_at
+                """,
+                [
+                    (row["account_id"], row["role"], row["name"], row["uuid"], row["status"], row["checked_at"])
+                    for row in rows
+                ],
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def directory(self, account_id: str | None = None) -> list[sqlite3.Row]:
+        if account_id is None:
+            return self.conn.execute(
+                "SELECT * FROM ms_directory ORDER BY account_id, role, name"
+            ).fetchall()
+        return self.conn.execute(
+            "SELECT * FROM ms_directory WHERE account_id = ? ORDER BY role, name",
+            (account_id,),
+        ).fetchall()
+
+
+def backup_file(source: Path, dest: Path) -> None:
+    """Согласованная копия через SQLite backup. Каталог базы не меняется."""
+    if not source.exists():
+        raise OzonError("базы ещё нет, копировать нечего", "NO_DATABASE")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_name(dest.name + ".tmp")
+    if temporary.exists():
+        temporary.unlink()
+    src = sqlite3.connect(source, timeout=5)
+    dst = sqlite3.connect(temporary, timeout=5)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.replace(temporary, dest)
+
+
+def restore_file(backup: Path, target: Path) -> None:
+    if not backup.exists():
+        raise OzonError("копии базы нет", "NO_DATABASE")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".restore")
+    if temporary.exists():
+        temporary.unlink()
+    src = sqlite3.connect(backup, timeout=5)
+    dst = sqlite3.connect(temporary, timeout=5)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.replace(temporary, target)
 
 
 def _link(row: sqlite3.Row) -> Link:

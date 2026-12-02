@@ -53,7 +53,7 @@ OZON_ACCOUNT_CCR_WAREHOUSE_STORES=
 
 Пустой маршрут опрос не запрещает. Строка без организации, проекта и склада помечается и для будущей записи не годится. Несколько складов: `id склада Ozon=название склада МойСклад`, пары через запятую. Запятая и `=` в названии склада не разбираются.
 
-`OZON_DRY_RUN=1`, `OZON_FBS_ENABLED=0`, `OZON_FBO_ENABLED=0`. Флаг FBS не включает фон и не трогает подписки Push.
+`OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`. Пока ключей нет, `OZON_FBS_ENABLED=0`: процесс не ходит в API. Когда ключи кабинета заданы, поставьте `OZON_FBS_ENABLED=1`. Тогда `serve` каждые 5 минут читает заказы и незавершённые отправления, сверяет имена с МойСклад, если есть отдельный токен чтения, и обновляет `/data/ozon.sqlite3.bak`. Подписку Push это не меняет. В `/readyz` поле `observer` равно `fbs-5m`, а `database` остаётся `not_opened`: HTTP-обработчик файл не открывает.
 
 ## После старта
 
@@ -70,7 +70,10 @@ curl -sS http://127.0.0.1:8080/readyz
 python -m ozon_connect import --account CCR
 python -m ozon_connect report --account CCR
 python -m ozon_connect fbs-poll --account CCR --days 7
+python -m ozon_connect fbs-reconcile
 python -m ozon_connect fbs-report --account CCR
+python -m ozon_connect ms-check
+python -m ozon_connect backup
 ```
 
-`import` нужен токен МойСклад и ключ Ozon. Он пишет только `/data/ozon.sqlite3`. `report` сеть не вызывает. `fbs-poll` один проход `POST /v4/posting/fbs/list` и при обрыве не двигает границу уже прочитанного.
+`import` нужен токен МойСклад и ключ Ozon. Он пишет только `/data/ozon.sqlite3`. `report` сеть не вызывает. `fbs-poll` один проход `POST /v4/posting/fbs/list` и при обрыве не двигает границу уже прочитанного. `fbs-reconcile` читает незавершённые по сроку сборки и эту границу не двигает. `ms-check` только читает справочник. `backup` снимает копию уже существующего файла.

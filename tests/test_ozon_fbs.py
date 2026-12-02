@@ -10,7 +10,7 @@ import pytest
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import loss_row, parse_push, poll_row, seal
-from ozon_connect.fbs_policy import DELIVERED_STATE, loss_plan
+from ozon_connect.fbs_policy import loss_plan
 from ozon_connect.fbs_poll import collect, parse_fbs_list, pull_account, windows
 from ozon_connect.ozon_read import post_json
 from ozon_connect.report import compare_topseller, run_report
@@ -116,21 +116,22 @@ def test_duplicate_restart_stale_and_two_accounts(tmp_path):
     assert "Иван" not in first["lines_json"]
     assert json.loads(first["lines_json"])[0]["price"] == "100.00"
     back = _keep("CCR", _posting("100", "awaiting_packaging"), "2026-12-03T00:00:00Z", route)
-    assert store.record_fbs(back) == "stale"
+    assert store.record_fbs(back) == "inserted"
     late = _keep("CCR", _posting("100", "delivered", "posting_received"), "2026-12-04T00:00:00Z", route)
     assert store.record_fbs(late) == "inserted"
     older = _keep("CCR", _posting("100", "awaiting_deliver"), "2026-12-01T00:00:00Z", route)
     assert store.record_fbs(older) == "stale"
     rolled = _keep("CCR", _posting("100", "delivering"), "2026-12-05T00:00:00Z", route)
-    assert store.record_fbs(rolled) == "conflict"
+    assert store.record_fbs(rolled) == "inserted"
     second = _keep("SHOP", _posting("100", "awaiting_packaging", warehouse=20), "2026-12-04T00:00:00Z", other)
     assert store.record_fbs(second) == "inserted"
     store.close()
 
     again = Store(path)
     snapshot = again.posting("CCR", "100")
-    assert snapshot["outcome"] == "delivered"
-    assert snapshot["ms_state_required"] == DELIVERED_STATE
+    assert snapshot["outcome"] == "open"
+    assert snapshot["status"] == "delivering"
+    assert snapshot["ms_state_required"] == ""
     assert snapshot["organization"] == "ООО Ромашка"
     assert snapshot["project"] == "Ozon"
     assert snapshot["ms_store"] == "FBS"
@@ -149,10 +150,12 @@ def test_duplicate_restart_stale_and_two_accounts(tmp_path):
     assert again.record_fbs(_keep(
         "CCR", _posting("100", "delivering"), "2026-12-06T00:00:00Z", route,
     )) == "duplicate"
-    assert again.record_fbs(_keep(
+    picked = again.record_fbs(_keep(
         "CCR", _posting("100", "driver_pickup"), "2026-12-06T00:00:00Z", route,
-    )) == "conflict"
-    assert again.posting("CCR", "100")["outcome"] == "loss"
+    ))
+    assert picked == "inserted"
+    assert again.posting("CCR", "100")["status"] == "driver_pickup"
+    assert any(row["loss_comment"] for row in again.fbs_history("CCR"))
     again.close()
     with pytest.raises(OzonError) as caught:
         loss_plan("  ")
@@ -252,7 +255,7 @@ def test_compare_file_rejects_extra_fields():
 
 def test_product_client_rejects_posting_method():
     with pytest.raises(OzonError) as caught:
-        post_json("client", "secret", "/v4/posting/fbs/list", {})
+        post_json("client", "secret", "/v4/posting/fbs/unfulfilled/list", {})
     assert caught.value.code == "READ_ONLY"
     assert "secret" not in str(caught.value)
 
@@ -264,7 +267,9 @@ def test_ready_stays_closed_when_fbs_flag_on(tmp_path, monkeypatch):
     monkeypatch.setenv("OZON_ACCOUNTS", "")
     settings = load_settings()
     assert settings.fbs_enabled is True
-    assert ready_body(settings)["database"] == "not_opened"
+    body = ready_body(settings)
+    assert body["database"] == "not_opened"
+    assert body["observer"] == "fbs-5m"
     assert not (tmp_path / "ozon.sqlite3").exists()
 
 

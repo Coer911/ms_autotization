@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import poll_row, seal
-from ozon_connect.ozon_read import post_fbs_list
+from ozon_connect.ozon_read import post_fbs_list, post_fbs_unfulfilled
 from ozon_connect.store import Store
 
 _PAGE = 100
@@ -57,23 +57,66 @@ def parse_fbs_list(payload: object) -> tuple[list[dict], str, bool]:
 
 
 def collect(post, since: str, until: str) -> list[dict]:
-    cursor = ""
-    seen = {""}
-    found: list[dict] = []
-    while True:
-        payload = post({
+    def body_for(cursor: str) -> dict:
+        return {
             "cursor": cursor,
             "filter": {"since": since, "to": until},
             "limit": _PAGE,
             "sort_dir": "ASC",
             "translit": False,
-            "with": {
-                "analytics_data": False,
-                "barcodes": False,
-                "financial_data": False,
-                "legal_info": False,
-            },
-        })
+            "with": _with_block(),
+        }
+
+    return _collect(post, body_for)
+
+
+def collect_unfulfilled(post, cutoff_from: str, cutoff_to: str) -> list[dict]:
+    """Незавершённые отправления по сроку сборки. Дату создания заказа не передаём."""
+
+    def body_for(cursor: str) -> dict:
+        return {
+            "cursor": cursor,
+            "filter": {"cutoff_from": cutoff_from, "cutoff_to": cutoff_to},
+            "limit": _PAGE,
+            "sort_dir": "ASC",
+            "translit": False,
+            "with": _with_block(),
+        }
+
+    return _collect(post, body_for)
+
+
+def ingest(store, account_id: str, postings: list[dict], order_at: str, route, message_type: str = "POLL_SNAPSHOT") -> dict[str, int]:
+    counts = {name: 0 for name in _COUNTS}
+    for raw in postings:
+        row = seal(account_id, poll_row(account_id, raw, message_type), order_at, route)
+        counts[store.record_fbs(row)] += 1
+    return counts
+
+
+def cutoff_windows(moment: datetime) -> list[tuple[str, str]]:
+    """Два окна времени сборки. Дата создания заказа в фильтр не входит.
+
+    Seller API принимает период не длиннее года и запрещает смешивать cutoff
+    с delivering_date. Снимок от 18.10.2026, swagger docs.ozon.ru.
+    """
+    if moment.tzinfo is None:
+        raise OzonError("время окна должно быть с часовым поясом", "WINDOW")
+    end = moment.astimezone(UTC).replace(microsecond=0)
+    past = end - timedelta(days=364)
+    future = end + timedelta(days=30)
+    return [
+        (past.strftime(_STAMP), end.strftime(_STAMP)),
+        (end.strftime(_STAMP), future.strftime(_STAMP)),
+    ]
+
+
+def _collect(post, body_for) -> list[dict]:
+    cursor = ""
+    seen = {""}
+    found: list[dict] = []
+    while True:
+        payload = post(body_for(cursor))
         page, new_cursor, has_next = parse_fbs_list(payload)
         found.extend(page)
         if len(found) > _MAX:
@@ -86,12 +129,13 @@ def collect(post, since: str, until: str) -> list[dict]:
         cursor = new_cursor
 
 
-def ingest(store, account_id: str, postings: list[dict], order_at: str, route) -> dict[str, int]:
-    counts = {name: 0 for name in _COUNTS}
-    for raw in postings:
-        row = seal(account_id, poll_row(account_id, raw), order_at, route)
-        counts[store.record_fbs(row)] += 1
-    return counts
+def _with_block() -> dict:
+    return {
+        "analytics_data": False,
+        "barcodes": False,
+        "financial_data": False,
+        "legal_info": False,
+    }
 
 
 def run_poll(settings, account: str | None, days: int) -> str:
@@ -109,8 +153,10 @@ def run_poll(settings, account: str | None, days: int) -> str:
         store.close()
 
 
-def pull_account(store, account, days: int, moment: datetime) -> str:
+def pull_account(store, account, days: int, moment: datetime, poster=None) -> str:
     def post(body: dict) -> dict:
+        if poster is not None:
+            return poster(body)
         return post_fbs_list(account.client_id, account.api_key, body)
 
     totals = {name: 0 for name in _COUNTS}
@@ -132,4 +178,31 @@ def pull_account(store, account, days: int, moment: datetime) -> str:
         f"{account.id}: окон {len(chunks)}, новых {totals['inserted']}, "
         f"повторов {totals['duplicate']}, устаревших {totals['stale']}, "
         f"конфликтов {totals['conflict']}, {route}"
+    )
+
+
+def reconcile_unfulfilled(store, account, moment: datetime, poster=None) -> str:
+    """Все незавершённые, которые Seller API отдаёт по сроку сборки.
+
+    Водяной знак опроса по дате создания не двигается: это отдельная сверка.
+    Срок сборки старше 364 суток в эти окна не попадает, метод длиннее года не принимает.
+    """
+
+    def post(body: dict) -> dict:
+        if poster is not None:
+            return poster(body)
+        return post_fbs_unfulfilled(account.client_id, account.api_key, body)
+
+    totals = {name: 0 for name in _COUNTS}
+    spans = cutoff_windows(moment)
+    observed = moment.astimezone(UTC).replace(microsecond=0).strftime(_STAMP)
+    for start, end in spans:
+        found = collect_unfulfilled(post, start, end)
+        counts = ingest(store, account.id, found, observed, account.route, "UNFULFILLED")
+        for name in totals:
+            totals[name] += counts[name]
+    return (
+        f"{account.id}: сверка незавершённых, окон {len(spans)}, "
+        f"новых {totals['inserted']}, повторов {totals['duplicate']}, "
+        f"устаревших {totals['stale']}, конфликтов {totals['conflict']}"
     )

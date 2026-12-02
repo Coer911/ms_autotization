@@ -32,11 +32,16 @@ def main(argv: list[str] | None = None) -> int:
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
+    sub.add_parser("fbs-reconcile", help="один проход незавершённых FBS по сроку сборки")
+    sub.add_parser("ms-check", help="прочитать UUID организации, проекта, склада и статуса")
+    sub.add_parser("backup", help="снять копию своей SQLite рядом с файлом базы")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
-    if settings.fbs_enabled or settings.fbo_enabled:
-        log.warning("FBS/FBO флаги включены, но serve их не исполняет и подписку Push не меняет")
+    if settings.fbo_enabled:
+        log.warning("FBO включён, но этот выпуск его не исполняет и подписку Push не меняет")
+    if settings.fbs_enabled and args.cmd != "serve":
+        log.info("FBS включён: serve опрашивает каждые 5 минут, эта команда подписку Push не меняет")
     try:
         return _dispatch(settings, args)
     except OzonError as error:
@@ -73,9 +78,43 @@ def _dispatch(settings, args) -> int:
 
         print(run_fbs_report(settings, account=args.account or None, limit=args.limit), end="")
         return 0
-    from ozon_connect.report import load_compare_file, run_compare
+    if args.cmd == "fbs-compare":
+        from ozon_connect.report import load_compare_file, run_compare
 
-    print(run_compare(settings, load_compare_file(args.file), account=args.account or None), end="")
+        print(run_compare(settings, load_compare_file(args.file), account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-reconcile":
+        from datetime import UTC, datetime
+
+        from ozon_connect.fbs_poll import reconcile_unfulfilled
+        from ozon_connect.store import Store
+
+        store = Store(settings.database_path)
+        try:
+            lines = [reconcile_unfulfilled(store, item, datetime.now(UTC)) for item in settings.accounts]
+        finally:
+            store.close()
+        if not lines:
+            raise OzonError("в OZON_ACCOUNTS нет кабинетов", "BAD_ACCOUNT")
+        print("\n".join(lines) + "\n", end="")
+        return 0
+    if args.cmd == "ms-check":
+        from datetime import UTC, datetime
+
+        from ozon_connect.ms_check import check_directories
+        from ozon_connect.store import Store
+
+        store = Store(settings.database_path)
+        try:
+            print(check_directories(settings, store, datetime.now(UTC)) + "\n", end="")
+        finally:
+            store.close()
+        return 0
+    from ozon_connect.store import backup_file
+
+    backup = settings.database_path.with_name(settings.database_path.name + ".bak")
+    backup_file(settings.database_path, backup)
+    print(f"копия базы: {backup.name}\n", end="")
     return 0
 
 
