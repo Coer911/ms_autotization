@@ -1,0 +1,25 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=8080 \
+    TZ=Europe/Moscow \
+    TP_DATABASE_URL=sqlite+aiosqlite:////data/tbank.sqlite3
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# общий клиент МойСклад + сам сервис; хаб и его автоматизации в образ не входят
+COPY hub/moysklad ./hub/moysklad
+COPY hub/__init__.py ./hub/__init__.py
+COPY services ./services
+COPY config.tbank.yaml ./config.tbank.yaml
+
+# база SQLite; на Dockhost сюда монтируется постоянный диск (не том хаба)
+RUN mkdir -p /data
+VOLUME /data
+
+EXPOSE 8080
+CMD ["python", "-m", "services.tbank_payments", "serve"]
