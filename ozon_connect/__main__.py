@@ -1,0 +1,122 @@
+"""Точка входа: python -m ozon_connect serve | import | report | fbs-poll | fbs-report | fbs-compare."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+
+from ozon_connect.errors import OzonError
+from ozon_connect.server import serve
+from ozon_connect.settings import load_settings
+
+log = logging.getLogger("ozon_connect")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ozon_connect")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    serve_parser = sub.add_parser("serve", help="слушать /healthz и /readyz")
+    serve_parser.add_argument("--host", default="")
+    import_parser = sub.add_parser("import", help="read-only сверка каталогов в свою SQLite")
+    import_parser.add_argument("--account", default="", help="один кабинет; пусто — все из OZON_ACCOUNTS")
+    report_parser = sub.add_parser("report", help="текстовый отчёт сохранённой карты, без внешних запросов")
+    report_parser.add_argument("--account", default="")
+    report_parser.add_argument("--limit", type=int, default=50)
+    fbs_parser = sub.add_parser("fbs-poll", help="один проход POST /v4/posting/fbs/list в свою SQLite")
+    fbs_parser.add_argument("--account", default="")
+    fbs_parser.add_argument("--days", type=int, default=7)
+    fbs_report = sub.add_parser("fbs-report", help="что уже лежит в очереди FBS, без внешних запросов")
+    fbs_report.add_argument("--account", default="")
+    fbs_report.add_argument("--limit", type=int, default=50)
+    compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
+    compare_parser.add_argument("file")
+    compare_parser.add_argument("--account", default="")
+    sub.add_parser("fbs-reconcile", help="один проход незавершённых FBS по сроку сборки")
+    sub.add_parser("ms-check", help="прочитать UUID организации, проекта, склада и статуса")
+    sub.add_parser("backup", help="снять копию своей SQLite рядом с файлом базы")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    settings = load_settings()
+    if settings.fbo_enabled:
+        log.warning("FBO включён, но этот выпуск его не исполняет и подписку Push не меняет")
+    if settings.fbs_enabled and args.cmd != "serve":
+        log.info("FBS включён: serve опрашивает каждые 5 минут, эта команда подписку Push не меняет")
+    try:
+        return _dispatch(settings, args)
+    except OzonError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+def _dispatch(settings, args) -> int:
+    if args.cmd == "serve":
+        log.info(
+            "старт dry_run=%s writes=blocked import=off accounts=%s",
+            int(settings.dry_run),
+            ",".join(account.id for account in settings.accounts) or "-",
+        )
+        serve(settings, host=args.host or settings.host)
+        return 0
+    if args.cmd == "import":
+        from ozon_connect.importer import run_import
+
+        log.info("импорт кабинетов=%s", args.account or "все")
+        return run_import(settings, account=args.account or None)
+    if args.cmd == "report":
+        from ozon_connect.report import run_report
+
+        print(run_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbs-poll":
+        from ozon_connect.fbs_poll import run_poll
+
+        print(run_poll(settings, account=args.account or None, days=args.days), end="")
+        return 0
+    if args.cmd == "fbs-report":
+        from ozon_connect.report import run_fbs_report
+
+        print(run_fbs_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbs-compare":
+        from ozon_connect.report import load_compare_file, run_compare
+
+        print(run_compare(settings, load_compare_file(args.file), account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-reconcile":
+        from datetime import UTC, datetime
+
+        from ozon_connect.fbs_poll import reconcile_unfulfilled
+        from ozon_connect.store import Store
+
+        store = Store(settings.database_path)
+        try:
+            lines = [reconcile_unfulfilled(store, item, datetime.now(UTC)) for item in settings.accounts]
+        finally:
+            store.close()
+        if not lines:
+            raise OzonError("в OZON_ACCOUNTS нет кабинетов", "BAD_ACCOUNT")
+        print("\n".join(lines) + "\n", end="")
+        return 0
+    if args.cmd == "ms-check":
+        from datetime import UTC, datetime
+
+        from ozon_connect.ms_check import check_directories
+        from ozon_connect.store import Store
+
+        store = Store(settings.database_path)
+        try:
+            print(check_directories(settings, store, datetime.now(UTC)) + "\n", end="")
+        finally:
+            store.close()
+        return 0
+    from ozon_connect.store import backup_file
+
+    backup = settings.database_path.with_name(settings.database_path.name + ".bak")
+    backup_file(settings.database_path, backup)
+    print(f"копия базы: {backup.name}\n", end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
