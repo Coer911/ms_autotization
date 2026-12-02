@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ozon_connect.errors import OzonError
@@ -35,10 +35,25 @@ def _flag(name: str, default: str) -> bool:
 
 
 @dataclass(frozen=True)
+class Route:
+    """Куда кабинет ляжет в МойСклад, когда запись разрешат. Сейчас это только подпись строки."""
+
+    organization: str = ""
+    project: str = ""
+    store: str = ""
+    warehouse_stores: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.organization and self.project and self.store)
+
+
+@dataclass(frozen=True)
 class Account:
     id: str
     client_id: str
     api_key: str
+    route: Route = field(default_factory=Route)
 
 
 @dataclass(frozen=True)
@@ -100,5 +115,39 @@ def _accounts() -> list[Account]:
                 f"и OZON_ACCOUNT_{suffix}_API_KEY",
                 "ACCOUNT_SECRET",
             )
-        found.append(Account(account_id, client_id, api_key))
+        found.append(Account(account_id, client_id, api_key, _route(suffix)))
     return found
+
+
+def _clean_label(value: str, name: str) -> str:
+    value = value.strip()
+    if "\n" in value or "\r" in value or len(value) > 255:
+        raise OzonError(f"{name} содержит перевод строки или длиннее 255", "BAD_ROUTE")
+    return value
+
+
+def _route(suffix: str) -> Route:
+    prefix = f"OZON_ACCOUNT_{suffix}_"
+    raw_map = os.environ.get(prefix + "WAREHOUSE_STORES", "").strip()
+    pairs: list[tuple[str, str]] = []
+    if raw_map:
+        for part in raw_map.split(","):
+            if part.count("=") != 1:
+                raise OzonError(
+                    f"{prefix}WAREHOUSE_STORES: пара «склад Ozon=склад МойСклад» без лишних знаков =",
+                    "BAD_ROUTE",
+                )
+            warehouse, store = (item.strip() for item in part.split("=", 1))
+            warehouse = _clean_label(warehouse, "склад Ozon")
+            store = _clean_label(store, "склад МойСклад")
+            if not warehouse or not store:
+                raise OzonError(f"{prefix}WAREHOUSE_STORES: пустая пара", "BAD_ROUTE")
+            pairs.append((warehouse, store))
+        if len({item[0] for item in pairs}) != len(pairs):
+            raise OzonError(f"{prefix}WAREHOUSE_STORES: склад Ozon указан дважды", "BAD_ROUTE")
+    return Route(
+        organization=_clean_label(os.environ.get(prefix + "ORGANIZATION", ""), "организация"),
+        project=_clean_label(os.environ.get(prefix + "PROJECT", ""), "проект"),
+        store=_clean_label(os.environ.get(prefix + "STORE", ""), "склад"),
+        warehouse_stores=tuple(pairs),
+    )

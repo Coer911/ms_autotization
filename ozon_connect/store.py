@@ -1,10 +1,11 @@
-"""SQLite карты Ozon Connect. Файл открывает только команда импорта."""
+"""SQLite Ozon Connect. serve файл не открывает. import, report и fbs-poll открывают."""
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
 
+from ozon_connect.fbs_policy import placement
 from ozon_connect.mapping import Audit, Link, candidates_blob, candidates_from_blob, skus_blob, skus_from_blob
 
 _SCHEMA = """
@@ -50,6 +51,91 @@ CREATE TABLE IF NOT EXISTS catalog_audit (
     kind TEXT NOT NULL,
     entity_type TEXT
 );
+CREATE TABLE IF NOT EXISTS fbs_inbox (
+    event_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    CHECK (source IN ('push', 'poll', 'loss')),
+    CHECK (state = 'held')
+);
+CREATE TABLE IF NOT EXISTS fbs_status_history (
+    event_key TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    source TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    substatus TEXT NOT NULL,
+    ozon_state TEXT NOT NULL,
+    previous_state TEXT NOT NULL,
+    warehouse_id TEXT NOT NULL,
+    shipment_date TEXT NOT NULL,
+    in_process_at TEXT NOT NULL,
+    delivering_date TEXT NOT NULL,
+    delivery_end TEXT NOT NULL,
+    cancel_reason_id TEXT NOT NULL,
+    cancellation_type TEXT NOT NULL,
+    cancelled_after_ship TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    order_at TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    lines_json TEXT NOT NULL,
+    apply_state TEXT NOT NULL,
+    organization TEXT NOT NULL,
+    project TEXT NOT NULL,
+    ms_store TEXT NOT NULL,
+    route_ready INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    ms_state_required TEXT NOT NULL,
+    loss_comment TEXT NOT NULL,
+    CHECK (source IN ('push', 'poll', 'loss')),
+    CHECK (apply_state IN ('current', 'stale', 'conflict', 'note')),
+    CHECK (route_ready IN (0, 1)),
+    CHECK (outcome IN ('open', 'delivered', 'cancelled', 'returned_to_warehouse', 'loss'))
+);
+CREATE INDEX IF NOT EXISTS fbs_history_posting
+    ON fbs_status_history (account_id, posting_number, received_at);
+CREATE TABLE IF NOT EXISTS fbs_postings (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    status TEXT NOT NULL,
+    substatus TEXT NOT NULL,
+    ozon_state TEXT NOT NULL,
+    warehouse_id TEXT NOT NULL,
+    organization TEXT NOT NULL,
+    project TEXT NOT NULL,
+    ms_store TEXT NOT NULL,
+    route_ready INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    ms_state_required TEXT NOT NULL,
+    loss_comment TEXT NOT NULL,
+    order_at TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    PRIMARY KEY (account_id, posting_number),
+    CHECK (route_ready IN (0, 1)),
+    CHECK (outcome IN ('open', 'delivered', 'cancelled', 'returned_to_warehouse', 'loss'))
+);
+CREATE TABLE IF NOT EXISTS fbs_poll_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL COLLATE BINARY,
+    since_at TEXT NOT NULL,
+    until_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    postings INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    CHECK (status IN ('incomplete', 'complete'))
+);
+CREATE TABLE IF NOT EXISTS fbs_poll_watermark (
+    account_id TEXT PRIMARY KEY COLLATE BINARY,
+    covered_until TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -62,9 +148,9 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_SCHEMA)
-        self.conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)",
-            ("schema",),
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+            ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue")),
         )
         self.conn.commit()
 
@@ -175,6 +261,197 @@ class Store:
         except Exception:
             self.conn.rollback()
             raise
+
+    def record_fbs(self, row: dict) -> str:
+        """Один факт. Повтор ключа историю не удлиняет. В МойСклад строка не уходит."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO fbs_inbox (
+                    event_key, account_id, posting_number, source, state, received_at
+                ) VALUES (?, ?, ?, ?, 'held', ?)
+                """,
+                (
+                    row["event_key"], row["account_id"], row["posting_number"],
+                    row["source"], row["received_at"],
+                ),
+            )
+            if cursor.rowcount == 0:
+                self.conn.commit()
+                return "duplicate"
+            current = self.conn.execute(
+                """
+                SELECT status, substatus, outcome, order_at
+                FROM fbs_postings
+                WHERE account_id = ? AND posting_number = ?
+                """,
+                (row["account_id"], row["posting_number"]),
+            ).fetchone()
+            decision = placement(None if current is None else dict(current), row)
+            stored = dict(row)
+            stored["apply_state"] = decision
+            self.conn.execute(
+                """
+                INSERT INTO fbs_status_history (
+                    event_key, account_id, posting_number, source, message_type,
+                    status, substatus, ozon_state, previous_state, warehouse_id,
+                    shipment_date, in_process_at, delivering_date, delivery_end,
+                    cancel_reason_id, cancellation_type, cancelled_after_ship,
+                    observed_at, order_at, received_at, lines_json, apply_state,
+                    organization, project, ms_store, route_ready, outcome,
+                    ms_state_required, loss_comment
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    stored["event_key"], stored["account_id"], stored["posting_number"],
+                    stored["source"], stored["message_type"], stored["status"], stored["substatus"],
+                    stored["ozon_state"], stored["previous_state"], stored["warehouse_id"],
+                    stored["shipment_date"], stored["in_process_at"], stored["delivering_date"],
+                    stored["delivery_end"], stored["cancel_reason_id"], stored["cancellation_type"],
+                    stored["cancelled_after_ship"], stored["observed_at"], stored["order_at"],
+                    stored["received_at"], stored["lines_json"], stored["apply_state"],
+                    stored["organization"], stored["project"], stored["ms_store"],
+                    stored["route_ready"], stored["outcome"], stored["ms_state_required"],
+                    stored["loss_comment"],
+                ),
+            )
+            if decision == "current":
+                self._upsert_posting(stored)
+            self.conn.commit()
+            return "inserted" if decision == "current" else decision
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def _upsert_posting(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO fbs_postings (
+                account_id, posting_number, status, substatus, ozon_state, warehouse_id,
+                organization, project, ms_store, route_ready, outcome, ms_state_required,
+                loss_comment, order_at, received_at, event_key
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(account_id, posting_number) DO UPDATE SET
+                status = excluded.status,
+                substatus = excluded.substatus,
+                ozon_state = excluded.ozon_state,
+                warehouse_id = excluded.warehouse_id,
+                organization = excluded.organization,
+                project = excluded.project,
+                ms_store = excluded.ms_store,
+                route_ready = excluded.route_ready,
+                outcome = excluded.outcome,
+                ms_state_required = excluded.ms_state_required,
+                loss_comment = excluded.loss_comment,
+                order_at = excluded.order_at,
+                received_at = excluded.received_at,
+                event_key = excluded.event_key
+            """,
+            (
+                row["account_id"], row["posting_number"], row["status"], row["substatus"],
+                row["ozon_state"], row["warehouse_id"], row["organization"], row["project"],
+                row["ms_store"], row["route_ready"], row["outcome"], row["ms_state_required"],
+                row["loss_comment"], row["order_at"], row["received_at"], row["event_key"],
+            ),
+        )
+
+    def posting(self, account_id: str, posting_number: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM fbs_postings WHERE account_id = ? AND posting_number = ?",
+            (account_id, posting_number),
+        ).fetchone()
+
+    def postings(self, account_id: str | None = None) -> list[sqlite3.Row]:
+        if account_id is None:
+            return self.conn.execute(
+                "SELECT * FROM fbs_postings ORDER BY account_id, posting_number"
+            ).fetchall()
+        return self.conn.execute(
+            "SELECT * FROM fbs_postings WHERE account_id = ? ORDER BY posting_number",
+            (account_id,),
+        ).fetchall()
+
+    def begin_poll(self, account_id: str, since_at: str, until_at: str, started_at: str) -> int:
+        cursor = self.conn.execute(
+            """
+            INSERT INTO fbs_poll_runs (account_id, since_at, until_at, started_at, status, postings)
+            VALUES (?, ?, ?, ?, 'incomplete', 0)
+            """,
+            (account_id, since_at, until_at, started_at),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def complete_poll(self, run_id: int, postings: int, covered_until: str, finished_at: str) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            run = self.conn.execute("SELECT account_id FROM fbs_poll_runs WHERE id = ?", (run_id,)).fetchone()
+            self.conn.execute(
+                """
+                UPDATE fbs_poll_runs
+                SET finished_at = ?, status = 'complete', postings = ?, error = NULL
+                WHERE id = ?
+                """,
+                (finished_at, postings, run_id),
+            )
+            self.conn.execute(
+                """
+                INSERT INTO fbs_poll_watermark (account_id, covered_until, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    covered_until = excluded.covered_until,
+                    updated_at = excluded.updated_at
+                WHERE excluded.covered_until > fbs_poll_watermark.covered_until
+                """,
+                (run["account_id"], covered_until, finished_at),
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def fail_poll(self, run_id: int, finished_at: str, error: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE fbs_poll_runs
+            SET finished_at = ?, status = 'incomplete', error = ?
+            WHERE id = ?
+            """,
+            (finished_at, error[:200], run_id),
+        )
+        self.conn.commit()
+
+    def watermark(self, account_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT covered_until FROM fbs_poll_watermark WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        return None if row is None else row["covered_until"]
+
+    def poll_runs(self, account_id: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM fbs_poll_runs WHERE account_id = ? ORDER BY id",
+            (account_id,),
+        ).fetchall()
+
+    def fbs_history(self, account_id: str | None = None) -> list[sqlite3.Row]:
+        if account_id is None:
+            query = "SELECT * FROM fbs_status_history ORDER BY account_id, posting_number, received_at, event_key"
+            return self.conn.execute(query).fetchall()
+        return self.conn.execute(
+            """
+            SELECT * FROM fbs_status_history
+            WHERE account_id = ?
+            ORDER BY posting_number, received_at, event_key
+            """,
+            (account_id,),
+        ).fetchall()
+
+    def fbs_counts(self) -> dict[str, int]:
+        inbox = self.conn.execute("SELECT COUNT(*) FROM fbs_inbox").fetchone()[0]
+        history = self.conn.execute("SELECT COUNT(*) FROM fbs_status_history").fetchone()[0]
+        return {"inbox": int(inbox), "history": int(history)}
 
 
 def _link(row: sqlite3.Row) -> Link:

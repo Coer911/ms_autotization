@@ -4,7 +4,7 @@
 
 ## Read-only импорт
 
-Команда `python -m ozon_connect import` читает каталоги и пишет только свою SQLite (`OZON_DATABASE_URL`, по умолчанию `/data/ozon.sqlite3`). `/healthz` и `/readyz` файл не открывают. В МойСклад и Ozon команда не пишет: МойСклад только `GET entity/product`, `entity/variant`, `entity/bundle`, `entity/service`; Ozon только `POST /v3/product/list` и `POST /v3/product/info/list`. FBS, FBO, вебхуки и документы не создаются.
+Команда `python -m ozon_connect import` читает каталоги и пишет только свою SQLite (`OZON_DATABASE_URL`, по умолчанию `/data/ozon.sqlite3`). `/healthz` и `/readyz` файл не открывают. В МойСклад и Ozon команда не пишет: МойСклад только `GET entity/product`, `entity/variant`, `entity/bundle`, `entity/service`; Ozon только `POST /v3/product/list` и `POST /v3/product/info/list`. Заказы, отгрузки и подписки Push не создаются. Повтор уже сохранённой карты без сети: `python -m ozon_connect report`. Развёртывание и очередь FBS: `docs/ozon/DEPLOY.md`, `docs/ozon/FBS.md`.
 
 Ключ строки — непустые `account_id` и `offer_id`, `TEXT` со сравнением `BINARY`. Пробелы, регистр и ведущие нули не нормализуются, в число строка не переводится. `code` не ключ. `ozon_product_id` и `ozon_skus` (sku, source, shipment_type, если они есть в `sources`) хранятся и в ключ не входят. `shipment_type` не считается схемой FBS/FBO.
 
@@ -14,7 +14,7 @@
 
 Публикация карты кабинета одна транзакция после полного обхода обеих сторон. Обрыв, в том числе на последней странице, помечает прогон `incomplete_fetch`: старые строки не становятся `missing` и не удаляются, карта не считается свежей. Повтор тех же данных не плодит строки. Одинаковый `offer_id` в разных `account_id` — две связи.
 
-Отчёт команда печатает в stdout: счётчики и проблемные `offer_id`, плюс список без ключа. Секретов и названий карточек в нём нет.
+`import` печатает JSON. `report` печатает тот же смысл текстом: счётчики, несопоставленные `offer_id` и список без ключа. Секретов и названий карточек в отчёте нет. Файл базы `report` не создаёт.
 
 Поле TopSeller по-прежнему не проверено живой карточкой. Нулевые остатки не отбрасываются, потому что читается список сущностей, а не отчёт остатков.
 

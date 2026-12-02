@@ -53,6 +53,15 @@ def group_cards(cards: list[OzonCard]) -> dict[str, list[OzonCard]]:
 def post_json(client_id: str, api_key: str, path: str, body: dict) -> dict:
     if path not in {_LIST, _INFO}:
         raise OzonError("Ozon Connect читает только список и карточку товара", "READ_ONLY")
+    return _post(client_id, api_key, path, body)
+
+
+def post_fbs_list(client_id: str, api_key: str, body: dict) -> dict:
+    """Только POST /v4/posting/fbs/list. Сборка, отмена и перевозка отсюда не вызываются."""
+    return _post(client_id, api_key, "/v4/posting/fbs/list", body)
+
+
+def _post(client_id: str, api_key: str, path: str, body: dict) -> dict:
     payload = json.dumps(body).encode()
     request = urllib.request.Request(
         BASE + path,
@@ -72,7 +81,7 @@ def post_json(client_id: str, api_key: str, path: str, body: dict) -> dict:
     except urllib.error.HTTPError as error:
         raise OzonError(f"Ozon ответил {error.code}", f"HTTP_{error.code}") from None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-        raise OzonError("Ozon не ответил каталогом", "TRANSPORT") from error
+        raise OzonError("Ozon не ответил", "TRANSPORT") from error
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

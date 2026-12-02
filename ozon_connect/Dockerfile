@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
-# Отдельный образ Ozon Connect. Корневой Dockerfile хаба не использует этот файл.
-# DOCKER_BUILDKIT=1 docker build -t ozon-connect -f ozon_connect/Dockerfile --build-context hub=hub ozon_connect
+# Второй контейнер. Корневой Dockerfile хаба этот файл не использует.
+# Dockhost: dockerFile=ozon_connect/Dockerfile, dockerContext=. (репозиторий целиком).
+# Именованный --build-context hub=hub в API Dockhost нет, поэтому контекст один.
+# docker build -f ozon_connect/Dockerfile .
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -13,15 +15,15 @@ ENV PYTHONUNBUFFERED=1 \
     OZON_DATABASE_URL=sqlite+aiosqlite:////data/ozon.sqlite3
 
 WORKDIR /app
-COPY requirements-ozon.txt /tmp/requirements-ozon.txt
+COPY ozon_connect/requirements-ozon.txt /tmp/requirements-ozon.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-ozon.txt \
     && useradd --uid 10001 --create-home --shell /usr/sbin/nologin ozon \
     && mkdir -p /data \
     && chown ozon:ozon /data
 
-COPY --from=hub __init__.py /app/hub/__init__.py
-COPY --from=hub moysklad /app/hub/moysklad
-COPY *.py /app/ozon_connect/
+COPY hub/__init__.py /app/hub/__init__.py
+COPY hub/moysklad /app/hub/moysklad
+COPY ozon_connect/*.py /app/ozon_connect/
 
 USER ozon
 VOLUME /data

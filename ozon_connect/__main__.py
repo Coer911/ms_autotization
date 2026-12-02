@@ -1,4 +1,4 @@
-"""Точка входа: python -m ozon_connect serve | import."""
+"""Точка входа: python -m ozon_connect serve | import | report | fbs-poll | fbs-report | fbs-compare."""
 
 from __future__ import annotations
 
@@ -20,11 +20,31 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser.add_argument("--host", default="")
     import_parser = sub.add_parser("import", help="read-only сверка каталогов в свою SQLite")
     import_parser.add_argument("--account", default="", help="один кабинет; пусто — все из OZON_ACCOUNTS")
+    report_parser = sub.add_parser("report", help="текстовый отчёт сохранённой карты, без внешних запросов")
+    report_parser.add_argument("--account", default="")
+    report_parser.add_argument("--limit", type=int, default=50)
+    fbs_parser = sub.add_parser("fbs-poll", help="один проход POST /v4/posting/fbs/list в свою SQLite")
+    fbs_parser.add_argument("--account", default="")
+    fbs_parser.add_argument("--days", type=int, default=7)
+    fbs_report = sub.add_parser("fbs-report", help="что уже лежит в очереди FBS, без внешних запросов")
+    fbs_report.add_argument("--account", default="")
+    fbs_report.add_argument("--limit", type=int, default=50)
+    compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
+    compare_parser.add_argument("file")
+    compare_parser.add_argument("--account", default="")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
     if settings.fbs_enabled or settings.fbo_enabled:
-        log.warning("FBS/FBO флаги включены, но этот выпуск их не исполняет")
+        log.warning("FBS/FBO флаги включены, но serve их не исполняет и подписку Push не меняет")
+    try:
+        return _dispatch(settings, args)
+    except OzonError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+def _dispatch(settings, args) -> int:
     if args.cmd == "serve":
         log.info(
             "старт dry_run=%s writes=blocked import=off accounts=%s",
@@ -33,14 +53,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         serve(settings, host=args.host or settings.host)
         return 0
-    log.info("импорт кабинетов=%s", args.account or "все")
-    from ozon_connect.importer import run_import
+    if args.cmd == "import":
+        from ozon_connect.importer import run_import
 
-    try:
+        log.info("импорт кабинетов=%s", args.account or "все")
         return run_import(settings, account=args.account or None)
-    except OzonError as error:
-        print(str(error), file=sys.stderr)
-        return 1
+    if args.cmd == "report":
+        from ozon_connect.report import run_report
+
+        print(run_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbs-poll":
+        from ozon_connect.fbs_poll import run_poll
+
+        print(run_poll(settings, account=args.account or None, days=args.days), end="")
+        return 0
+    if args.cmd == "fbs-report":
+        from ozon_connect.report import run_fbs_report
+
+        print(run_fbs_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    from ozon_connect.report import load_compare_file, run_compare
+
+    print(run_compare(settings, load_compare_file(args.file), account=args.account or None), end="")
+    return 0
 
 
 if __name__ == "__main__":
