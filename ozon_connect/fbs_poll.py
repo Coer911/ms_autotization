@@ -115,14 +115,20 @@ def _collect(post, body_for) -> list[dict]:
     cursor = ""
     seen = {""}
     found: list[dict] = []
+    pages = 0
     while True:
         payload = post(body_for(cursor))
         page, new_cursor, has_next = parse_fbs_list(payload)
+        pages += 1
+        if pages > _MAX:
+            raise OzonError(f"за окно больше {_MAX} страниц", "FBS")
         found.extend(page)
         if len(found) > _MAX:
             raise OzonError(f"за окно больше {_MAX} отправлений", "FBS")
         if not has_next:
             return found
+        if not page:
+            raise OzonError("Seller API отдал пустую страницу с has_next", "FBS")
         if not new_cursor or new_cursor in seen:
             raise OzonError("Seller API не сдвинул cursor", "FBS")
         seen.add(new_cursor)

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from hub.automations.logistics_sheet import LogisticsSheet
+from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_policy import DELIVERED_STATE
 from ozon_connect.fbs_poll import cutoff_windows, reconcile_unfulfilled
@@ -58,6 +59,21 @@ def _page(number: str, status: str) -> dict:
 
 def test_interval_is_five_minutes():
     assert INTERVAL == 300
+
+
+def test_empty_fbs_page_with_has_next_stops():
+    from ozon_connect.fbs_poll import collect
+
+    calls = {"n": 0}
+
+    def post(_body):
+        calls["n"] += 1
+        return {"postings": [], "has_next": True, "cursor": f"c{calls['n']}"}
+
+    with pytest.raises(OzonError) as caught:
+        collect(post, "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z")
+    assert caught.value.code == "FBS"
+    assert calls["n"] == 1
 
 
 def test_unfulfilled_uses_cutoff_and_keeps_old_orders(tmp_path):
@@ -140,6 +156,7 @@ def test_directory_saves_uuid_and_does_not_write(tmp_path):
     class Reader:
         def __init__(self):
             self.writes = []
+            self.closed = 0
 
         async def iterate(self, path, limit=100, filter=""):
             name = filter.removeprefix("name=")
@@ -163,6 +180,15 @@ def test_directory_saves_uuid_and_does_not_write(tmp_path):
         async def put(self, *args, **kwargs):
             self.writes.append("put")
 
+        async def close(self):
+            self.closed += 1
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            await self.close()
+
     reader = Reader()
     settings = _settings(tmp_path / "ozon.sqlite3", token="token")
     from ozon_connect.ms_check import check_directories
@@ -170,6 +196,7 @@ def test_directory_saves_uuid_and_does_not_write(tmp_path):
     store = Store(settings.database_path)
     text = check_directories(settings, store, MOMENT, reader)
     assert reader.writes == []
+    assert reader.closed == 0
     assert "token" not in text
     saved = {row["role"]: row for row in store.directory("CCR") if row["name"] in {"ООО Ромашка", "Ozon", "Основной", "FBS", DELIVERED_STATE}}
     assert saved["organization"]["uuid"] == ORG
@@ -184,6 +211,39 @@ def test_directory_saves_uuid_and_does_not_write(tmp_path):
     state = [row for row in store.directory("CCR") if row["role"] == "customerorder_state"][0]
     assert state["status"] == "matched"
     assert state["uuid"] == STATE
+    store.close()
+
+
+def test_directory_closes_owned_moysklad_client(tmp_path, monkeypatch):
+    closed = {"n": 0}
+
+    class FakeMs:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def iterate(self, path, limit=100, filter=""):
+            if False:
+                yield {}
+
+        async def metadata(self, type_):
+            return {"states": []}
+
+        async def close(self):
+            closed["n"] += 1
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            await self.close()
+
+    monkeypatch.setattr("hub.moysklad.client.MoySklad", FakeMs)
+    settings = _settings(tmp_path / "ozon.sqlite3", token="token")
+    from ozon_connect.ms_check import check_directories
+
+    store = Store(settings.database_path)
+    check_directories(settings, store, MOMENT)
+    assert closed["n"] == 1
     store.close()
 
 

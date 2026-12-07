@@ -151,8 +151,16 @@ def run_compare(settings: Settings, external: list, account: str | None = None) 
 
 
 def compare_topseller(snapshots: list[dict], external: list[dict]) -> str:
-    """Сверка списка, который оператор выгрузил сам. TopSeller по сети не вызывается."""
-    ours = {(row["account_id"], row["posting_number"]): row for row in snapshots}
+    """Сверка списка, который оператор выгрузил сам. TopSeller по сети не вызывается.
+
+    Файл без account_id: снимок должен быть одного кабинета, иначе номера смешаются.
+    """
+    accounts = sorted({row["account_id"] for row in snapshots})
+    if len(accounts) > 1:
+        raise OzonError("для сверки укажите --account: в снимке несколько кабинетов", "COMPARE")
+    ours = {row["posting_number"]: row for row in snapshots}
+    if len(ours) != len(snapshots):
+        raise OzonError("в снимке один posting_number дважды", "COMPARE")
     theirs: dict[str, str] = {}
     for item in external:
         if not isinstance(item, dict) or set(item) - {"posting_number", "status"}:
@@ -164,11 +172,11 @@ def compare_topseller(snapshots: list[dict], external: list[dict]) -> str:
         if number in theirs and theirs[number] != status:
             raise OzonError(f"в файле сверки два статуса у {number}", "COMPARE")
         theirs[number] = status
-    only_ours = sorted(number for _, number in ours if number not in theirs)
-    only_file = sorted(number for number in theirs if number not in {item[1] for item in ours})
+    only_ours = sorted(number for number in ours if number not in theirs)
+    only_file = sorted(number for number in theirs if number not in ours)
     differ = sorted(
         number for number, status in theirs.items()
-        if any(row["posting_number"] == number and row["status"] != status for row in ours.values())
+        if number in ours and ours[number]["status"] != status
     )
     lines = [
         "Сверка с выгрузкой TopSeller. Сеть не вызывалась.",
@@ -181,7 +189,6 @@ def compare_topseller(snapshots: list[dict], external: list[dict]) -> str:
     for number in only_file:
         lines.append(f"  файл\t{number}\t{theirs[number]}")
     for number in differ:
-        own = next(row["status"] for row in ours.values() if row["posting_number"] == number)
-        lines.append(f"  статус\t{number}\tнаш {own}\tфайл {theirs[number]}")
+        lines.append(f"  статус\t{number}\tнаш {ours[number]['status']}\tфайл {theirs[number]}")
     lines.append("")
     return "\n".join(lines)

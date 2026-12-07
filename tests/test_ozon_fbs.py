@@ -253,6 +253,17 @@ def test_compare_file_rejects_extra_fields():
     assert "Иван" not in str(caught.value)
 
 
+def test_compare_requires_single_account():
+    ours = [
+        {"account_id": "CCR", "posting_number": "100", "status": "delivering"},
+        {"account_id": "OTHER", "posting_number": "100", "status": "cancelled"},
+    ]
+    with pytest.raises(OzonError) as caught:
+        compare_topseller(ours, [{"posting_number": "100", "status": "delivering"}])
+    assert caught.value.code == "COMPARE"
+    assert "--account" in str(caught.value)
+
+
 def test_product_client_rejects_posting_method():
     with pytest.raises(OzonError) as caught:
         post_json("client", "secret", "/v4/posting/fbs/unfulfilled/list", {})

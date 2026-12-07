@@ -72,14 +72,20 @@ def check_directories(settings, store, moment: datetime, ms=None) -> str:
         return "МойСклад не проверялся: нет OZON_MOYSKLAD_TOKEN"
     if not settings.accounts:
         return "МойСклад не проверялся: кабинет не задан"
-    if ms is None:
-        from hub.moysklad.client import MoySklad
-
-        ms = MoySklad(settings.moysklad_token, rps=settings.moysklad_rps)
     checked_at = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = asyncio.run(collect_directory(ms, settings.accounts, checked_at))
+    if ms is not None:
+        rows = asyncio.run(collect_directory(ms, settings.accounts, checked_at))
+    else:
+        rows = asyncio.run(_collect_with_client(settings, checked_at))
     store.save_directory(rows)
     return format_directory(rows)
+
+
+async def _collect_with_client(settings, checked_at: str) -> list[dict]:
+    from hub.moysklad.client import MoySklad
+
+    async with MoySklad(settings.moysklad_token, rps=settings.moysklad_rps) as ms:
+        return await collect_directory(ms, settings.accounts, checked_at)
 
 
 def format_directory(rows: list[dict]) -> str:
