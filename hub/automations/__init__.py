@@ -21,9 +21,12 @@
 
 Наружу (почта, Telegram) — только через ctx.channels, записи в МойСклад — только
 через ctx.set_state / ctx.set_fields: так HUB_DRY_RUN выключает побочные эффекты разом.
+`dry_run: true` у записи в config.yaml делает то же для одной автоматизации.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import importlib
 import inspect
 import logging
@@ -89,7 +92,20 @@ class Context:
 
     def run_key(self, automation: Automation, key: str) -> str:
         """В dry-run свой ключ: пробные прогоны не блокируют настоящую работу."""
-        return f"dry:{key}" if self.settings.dry_run else key
+        dry = self.settings.dry_run or getattr(automation, "dry_run", False)
+        return f"dry:{key}" if dry else key
+
+    def for_automation(self, automation: Automation) -> Context:
+        """Контекст прогона: у автоматизации с dry_run — пробные клиент, каналы и настройки."""
+        if self.settings.dry_run or not getattr(automation, "dry_run", False):
+            return self
+        settings = dataclasses.replace(self.settings, dry_run=True)
+        channels = copy.copy(self.channels)
+        channels.s = settings
+        ctx = dataclasses.replace(self, ms=self.ms.dry_view(), settings=settings, channels=channels)
+        if hasattr(self, "event"):
+            ctx.event = self.event
+        return ctx
 
     async def step_done(self, automation: Automation, key: str, step: str) -> bool:
         return await self.storage.get(f"step:{automation.name}:{key}:{step}") is not None
@@ -130,6 +146,10 @@ class Automation:
         params = dict(params or {})
         params.pop("enabled", None)
         params.pop("uses", None)
+        dry_run = params.pop("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise ConfigError(f"{name}: dry_run — true или false, а не {dry_run!r}")
+        self.dry_run = dry_run
         clash = {k for k in self.defaults if k != "entity" and hasattr(type(self), k)}
         if clash:
             raise ConfigError(f"{self.kind}: параметры {sorted(clash)} совпадают с атрибутами класса")
@@ -183,7 +203,8 @@ class Automation:
 
     def describe(self) -> dict:
         return {"name": self.name, "uses": self.kind, "title": self.title,
-                "entity": None if self.scheduled else self.entity, "params": self.params}
+                "entity": None if self.scheduled else self.entity, "params": self.params,
+                "dry_run": self.dry_run}
 
 
 def discover() -> None:

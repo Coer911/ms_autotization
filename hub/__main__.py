@@ -64,8 +64,13 @@ def webhook_access_denied(exc: MoySkladError) -> bool:
     return exc.status == 403 or WEBHOOK_ADMIN_CODE in exc.codes
 
 
+def dry_note(s: Settings) -> None:
+    if s.dry_run:
+        warn("HUB_DRY_RUN: запись в МойСклад не уходит, только лог (DRY RUN МойСклад …)")
+
+
 def client(s: Settings) -> MoySklad:
-    return MoySklad(s.ms_token, s.ms_base, rps=s.ms_rps)
+    return MoySklad(s.ms_token, s.ms_base, rps=s.ms_rps, dry_run=s.dry_run)
 
 
 async def find_one(ms: MoySklad, type_: str, ref: str):
@@ -206,6 +211,7 @@ async def cmd_reference(s: Settings, what: str, kind: str) -> int:
 async def cmd_setup(s: Settings) -> int:
     need = {(a.entity, a.params["mark_field"]) for a in build(s.automations)
             if not a.scheduled and a.params.get("mark_field")}
+    dry_note(s)
     async with client(s) as ms:
         for type_, name in sorted(need):
             try:
@@ -234,6 +240,7 @@ async def cmd_webhooks(s: Settings, action: str) -> int:
         if not s.webhook_url:
             bad("нужны HUB_PUBLIC_URL и HUB_WEBHOOK_SECRET")
             return 1
+        dry_note(s)
         if action == "install":
             for type_ in types:
                 have = {h["action"] for h in hooks if h["entityType"] == type_ and h["url"] == s.webhook_url}
@@ -284,7 +291,7 @@ async def cmd_run(s: Settings, name: str, ref: str, force: bool) -> int:
                                         label=f"{a.name} {slot}", lease=hub.settings.lease_seconds,
                                         force=True)
             o = await hub.engine._run(a, key, f"{a.name} {slot}",
-                                      lambda: a.run_scheduled(hub.ctx, slot))
+                                      lambda: a.run_scheduled(hub.ctx.for_automation(a), slot))
             print(f"  {o.status}: {o.detail}")
             return 0
         obj = await find_one(hub.ms, a.entity, ref)
@@ -304,6 +311,7 @@ async def cmd_run(s: Settings, name: str, ref: str, force: bool) -> int:
 
 async def cmd_set(s: Settings, kind: str, ref: str, what: str, args: list[str]) -> int:
     type_ = resolve_type(kind).type
+    dry_note(s)
     async with client(s) as ms:
         obj = await find_one(ms, type_, ref)
         if what == "state":

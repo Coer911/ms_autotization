@@ -38,7 +38,8 @@ class Hub:
         self.settings = settings
         self.storage = storage
         self.automations = build(settings.automations)
-        self.ms = ms or MoySklad(settings.ms_token, settings.ms_base, rps=settings.ms_rps)
+        self.ms = ms or MoySklad(settings.ms_token, settings.ms_base, rps=settings.ms_rps,
+                                 dry_run=settings.dry_run)
         self.channels = channels or Channels(settings)
         self.ctx = Context(self.ms, storage, self.channels, settings,
                            logging.getLogger("hub.automation"))
@@ -125,6 +126,8 @@ class Hub:
                                " (HUB_DATABASE_URL); на SQLite запускайте роль all")
         if self.settings.dry_run:
             log.warning("HUB_DRY_RUN включён: наружу и в МойСклад ничего не пишется, только журнал")
+        elif dry := [a.name for a in self.automations if a.dry_run]:
+            log.warning("dry_run в config.yaml: %s — пишут только в журнал", ", ".join(dry))
         await self._hello(role)
         log.info("роль %s; автоматизации: %s; слежу за: %s", role,
                  ", ".join(a.name for a in self.automations) or "нет", ", ".join(self.types) or "—")

@@ -13,10 +13,17 @@
 
 Справочные вещи (статусы, доп. поля, шаблоны печати) кешируются на META_TTL секунд:
 они меняются редко, а запрашиваются на каждое событие.
+
+dry_run=True (HUB_DRY_RUN=1 или dry_run у автоматизации): POST/PUT/DELETE/PATCH
+не уходят, а пишутся в лог и в dry_writes. Чтение и печать (POST …/export) работают.
+
+Новые карточки — только через create(): сначала поиск дублей, затем явный allow_create.
 """
 from __future__ import annotations
 
 import asyncio
+import copy
+import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator
@@ -26,6 +33,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+log = logging.getLogger("hub.moysklad")
+
 BASE = "https://api.moysklad.ru/api/remap/1.2"
 USER_AGENT = "moysklad-hub/1.0 (+https://github.com/Coer911/ms_autotization)"
 WINDOW_SECONDS = 3.0
@@ -33,6 +42,9 @@ PARALLEL = 4
 META_TTL = 300.0
 # лимит запросов за 3 с для токена пользователя по датам (_restrictions.md)
 USER_TOKEN_LIMITS = (("2026-12-01", 11), ("2026-09-01", 15), ("2026-05-12", 22), ("0000-00-00", 45))
+WRITE_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+# точные поля для поиска дублей перед созданием (фильтр `=`, dictionaries/_product.md, _counterparty.md)
+DUPLICATE_KEYS = ("code", "article", "inn")
 
 
 def user_token_budget(today: date | None = None) -> int:
@@ -82,6 +94,10 @@ class NotFound(MoySkladError):
     pass
 
 
+class WriteNotAllowed(Exception):
+    """Создание без явного разрешения: дублей не нашлось, но «да» никто не сказал."""
+
+
 def entity_id(href: str) -> str:
     """https://…/entity/demand/<id>?x=1 -> <id>"""
     return urlparse(href).path.rstrip("/").rsplit("/", 1)[-1]
@@ -92,11 +108,25 @@ def meta_of(obj: dict) -> dict:
     return {"meta": obj["meta"]}
 
 
+def is_print(method: str, path: str) -> bool:
+    """POST …/export/ — печатная форма (documents/_print.md): документ в МойСклад не меняет."""
+    return method.upper() == "POST" and urlparse(path).path.rstrip("/").endswith("/export")
+
+
+def _search_words(name: str) -> list[str]:
+    """Значимые слова названия, длинные первыми: «Экватор Уганда Бузи 1 кг» → Экватор, Уганда, Бузи."""
+    words = {w.strip("«»\"'.,()") for w in name.split()}
+    return sorted((w for w in words if len(w) >= 4), key=len, reverse=True)[:3]
+
+
 class MoySklad:
     def __init__(self, token: str, base: str = BASE, *, rps: int | None = None,
-                 transport: httpx.AsyncBaseTransport | None = None, retries: int = 5):
+                 transport: httpx.AsyncBaseTransport | None = None, retries: int = 5,
+                 dry_run: bool = False):
         if not token:
             raise ValueError("не задан токен МойСклад (MOYSKLAD_TOKEN)")
+        self.dry_run = dry_run
+        self.dry_writes: list[dict] = []
         self.base = base.rstrip("/")
         self._host = urlparse(self.base).netloc
         self._fixed_budget = max(1, min(rps, 45)) if rps else None
@@ -125,6 +155,22 @@ class MoySklad:
     async def __aexit__(self, *exc) -> None:
         await self.close()
 
+    def dry_view(self) -> MoySklad:
+        """Тот же клиент (лимиты, кеш, соединение) в пробном режиме. Закрывать не нужно."""
+        if self.dry_run:
+            return self
+        view = copy.copy(self)
+        view.dry_run = True
+        return view
+
+    def _dry(self, method: str, path: str, params: dict | None, body: Any) -> httpx.Response:
+        self.dry_writes.append({"method": method, "path": path, "params": params, "body": body})
+        keys = sorted(body) if isinstance(body, dict) else type(body).__name__
+        log.info("DRY RUN МойСклад %s %s поля %s", method, path, keys)
+        echo = {"dryRun": True, **(body if isinstance(body, dict) else {})}
+        url = path if path.startswith("http") else f"{self.base}/{path}"
+        return httpx.Response(200, json=echo, request=httpx.Request(method, url))
+
     # ── транспорт ────────────────────────────────────────────────────────────
 
     @property
@@ -145,6 +191,9 @@ class MoySklad:
                       json: Any = None) -> httpx.Response:
         """Запрос с лимитами и повторами. 3xx не разворачиваются — их ждёт печать."""
         path = path if path.startswith("http") else path.lstrip("/")
+        method = method.upper()
+        if self.dry_run and method in WRITE_METHODS and not is_print(method, path):
+            return self._dry(method, path, params, json)
         for attempt in range(self._retries):
             async with self._sem:
                 await self._throttle()
@@ -233,6 +282,48 @@ class MoySklad:
         path = f"entity/{type_}/{id_}" + (f"?expand={expand}" if expand else "")
         return await self.put(path, body)
 
+    async def find_duplicates(self, type_: str, body: dict) -> list[dict]:
+        """Уже существующие карточки, похожие на body: точно по коду, артикулу, ИНН,
+        затем контекстным поиском (_general.md, «Контекстный поиск») по названию и его словам.
+        Каждая найденная — с причиной в «_match»."""
+        found: dict[str, dict] = {}
+
+        def add(rows: list[dict], reason: str) -> None:
+            for row in rows:
+                key = row.get("id") or row.get("meta", {}).get("href", "")
+                found.setdefault(key, {**row, "_match": reason})
+
+        for key in DUPLICATE_KEYS:
+            value = str(body.get(key) or "").strip()
+            if value:
+                page = await self.get(f"entity/{type_}", filter=f"{key}={value}", limit=10)
+                add(page.get("rows", []), f"{key}={value}")
+        name = str(body.get("name") or "").strip()
+        if name:
+            for query in [name, *_search_words(name)]:
+                page = await self.get(f"entity/{type_}", search=query, limit=10)
+                add(page.get("rows", []), f"название ~ «{query}»")
+                if found:
+                    break
+        return list(found.values())
+
+    async def create(self, type_: str, body: dict, *, allow_create: bool = False) -> dict:
+        """Создать карточку (товар, контрагента …), если похожей нет.
+
+        Нашлись похожие — ничего не создаём и возвращаем {"created": False, "found": [...]}:
+        пусть человек выберет существующую. Похожих нет — создаём только при allow_create=True
+        (явное «да» пользователя), иначе WriteNotAllowed."""
+        found = await self.find_duplicates(type_, body)
+        if found:
+            log.info("%s «%s»: найдено похожих %d — не создаю", type_, body.get("name"), len(found))
+            return {"created": False, "found": found}
+        if not allow_create:
+            raise WriteNotAllowed(
+                f"{type_} «{body.get('name', '')}»: похожих нет, но создание не подтверждено"
+                " (нужно явное «да» и allow_create=True)")
+        entity = await self.post(f"entity/{type_}", body)
+        return {"created": True, "entity": entity, "dry_run": bool(entity.get("dryRun"))}
+
     async def positions(self, type_: str, id_: str) -> list[dict]:
         return [row async for row in self.iterate(f"entity/{type_}/{id_}/positions",
                                                   expand="assortment")]
@@ -308,8 +399,11 @@ class MoySklad:
         for row in page.get("rows", []):
             if row.get("template", {}).get("meta", {}).get("href") == href:
                 return row["href"]
-        return (await self.post(f"entity/{type_}/{doc_id}/publication",
-                                {"template": meta_of(template)}))["href"]
+        created = await self.post(f"entity/{type_}/{doc_id}/publication",
+                                  {"template": meta_of(template)})
+        if created.get("dryRun"):
+            return ""
+        return created["href"]
 
     # ── вебхуки ──────────────────────────────────────────────────────────────
 

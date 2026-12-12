@@ -49,7 +49,8 @@ description: Добавить или изменить автоматизацию
   Переход статуса — `event.state_changed(obj.state)` и `event.previous_state`.
 - `run()` — работа. Наружу только через `ctx.channels`, записи в МойСклад только через
   `ctx.set_state()` / `ctx.set_fields()`: тогда dry-run и журнал работают сами. Чтение —
-  `ctx.ms` и `hub.moysklad.fields`.
+  `ctx.ms` и `hub.moysklad.fields`. Создать карточку (товар, контрагента) автоматизация
+  не должна; если очень надо — `ctx.ms.create()` с поиском дублей (скил `moysklad-api`).
 - `raise Skip("почему")` — делать нечего, повторять бессмысленно. Любое другое исключение —
   повтор по расписанию.
 - Несколько каналов — каждый в `ctx.step_done/mark_step` с ключом
@@ -74,7 +75,9 @@ python3 -m pytest -q && ruff check .
 
 ## 4. Включи и обкатай
 
-Запись в `config.yaml` с `enabled: true`, затем `python -m hub check`. На реальной записи —
+Запись в `config.yaml` с `enabled: true` и `dry_run: true`, затем `python -m hub check`.
+С `dry_run: true` автоматизация только пишет в журнал, даже если хаб в боевом режиме;
+убирай флаг, когда журнал показал верное. На реальной записи —
 `python -m hub run <имя> <номер>` при `HUB_DRY_RUN=1`: покажет, что ушло бы и что записалось бы.
 Пробные прогоны не блокируют боевые. Потом деплой (скил `deploy-hub`).
 

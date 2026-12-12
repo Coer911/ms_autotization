@@ -99,6 +99,33 @@ async def test_dry_run_does_not_write_to_moysklad(fake, make_hub):
     assert hub.ctx.writes[0]["state"] == "Отгружен"
 
 
+async def test_dry_run_per_automation_in_config(fake, make_hub):
+    """dry_run у одной записи config.yaml: она только в журнал, соседняя пишет по-настоящему."""
+    hub = await make_hub({"sync_order_state": {"dry_run": True},
+                          "shipped": {"uses": "notify", "entity": "demand", "state": "Отгружен",
+                                      "telegram_chats": ["-1"]}})
+    assert not hub.settings.dry_run and not hub.ms.dry_run
+    o = fake.add_order("0007", state="Собран")
+    d = fake.add_demand("00307", order=o)
+    await webhook(hub, fake, "demand", d["id"], "r")
+    out = {x.automation: x for x in await hub.tick()}
+    assert "dry-run" in out["sync_order_state"].detail
+    assert fake.db["customerorder"][o["id"]]["state"]["name"] == "Собран"
+    assert [m for m, _ in fake.calls if m in ("POST", "PUT", "DELETE")] == []
+    assert hub.channels.messages and out["shipped"].status == "done"   # боевая — ушло
+    assert await hub.storage.run("sync_order_state", f"dry:{d['id']}:Отгружен") is not None
+
+
+def test_dry_run_flag_must_be_bool():
+    import pytest
+
+    from hub.automations import ConfigError, build
+    assert build({"sync_order_state": {"dry_run": True}})[0].dry_run is True
+    assert build({"sync_order_state": {}})[0].dry_run is False
+    with pytest.raises(ConfigError, match="dry_run"):
+        build({"sync_order_state": {"dry_run": "да"}})
+
+
 async def test_daily_digest_once_per_day(fake, make_hub):
     hub = await make_hub({"daily_digest": {"at": "18:00", "telegram_chats": ["-5"]}})
     fake.add_order("0005", state="Новый")

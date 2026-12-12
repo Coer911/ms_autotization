@@ -57,7 +57,10 @@ curl localhost:8080/healthz
 ```
 
 `HUB_DRY_RUN=1` — хаб пишет в журнал, что сделал бы, но ничего не отправляет и не меняет
-в МойСклад. Так и начинайте; боевой режим — `HUB_DRY_RUN=0`.
+в МойСклад. Так и начинайте; боевой режим — `HUB_DRY_RUN=0`. Клиент МойСклад при этом
+не отправляет POST/PUT/DELETE (кроме печати `…/export`), а пишет их в лог `DRY RUN МойСклад`.
+Одну автоматизацию можно держать пробной при боевом хабе: `dry_run: true` в её записи
+`config.yaml` (видно в `/healthz` → `dry_run_automations`).
 
 Без Docker: `python3 -m pip install -r requirements-dev.txt && python3 -m pytest -q && python3 -m hub serve`.
 

@@ -112,7 +112,8 @@ def create_app(settings: Settings | None = None, *, background: bool = True,
     async def healthz(h: Hub = Depends(get_hub)):
         return {"ok": True, "role": settings.role, "dry_run": settings.dry_run,
                 "pending": await h.storage.pending_count(),
-                "automations": [a.name for a in h.automations]}
+                "automations": [a.name for a in h.automations],
+                "dry_run_automations": [a.name for a in h.automations if a.dry_run]}
 
     @app.post("/hooks/moysklad/{secret}", status_code=204)
     async def moysklad_hook(secret: str, request: Request, h: Hub = Depends(get_hub)):
