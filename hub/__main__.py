@@ -406,8 +406,8 @@ async def cmd_route_sheet(s: Settings, month: str, state: str, out: str,
 
 
 PRINT_DEFAULT = {"customerorder": "Счет покупателю лого + печать"}
-# Чьи шаблоны можно подставить при печати (documents/_print.md): тип → [(тип шаблонов, только
-# стандартные)]. Счёт заказа печатается шаблоном invoiceout, хотя POST идёт на customerorder.
+# Чьи шаблоны можно подставить при печати комплекта (documents/_print.md): тип → [(тип шаблонов,
+# только стандартные)]. Счёт заказа — шаблон invoiceout, поэтому он печатается комплектом.
 PRINT_RELATED = {
     "customerorder": [("invoiceout", False), ("factureout", False), ("demand", True)],
     "demand": [("invoiceout", False), ("customerorder", False), ("factureout", False)],
@@ -452,7 +452,9 @@ async def cmd_print(s: Settings, kind: str, ref: str, template: str, telegram: b
     async with client(s) as ms:
         obj = await find_one(ms, type_, ref)
         tpl = await find_print_template(ms, type_, name)
-        data = await ms.export(type_, obj.id, tpl, "pdf")
+        own = f"/entity/{type_}/metadata/" in tpl.get("meta", {}).get("href", "")
+        data = (await ms.export(type_, obj.id, tpl, "pdf") if own
+                else await ms.export_set(type_, obj.id, [tpl]))
     tpl_name = tpl.get("name", name)
     filename = f"{_file_part(tpl_name)} {_file_part(obj.name)}.pdf"
     path = Path(out or filename)

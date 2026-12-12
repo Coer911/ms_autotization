@@ -2,8 +2,8 @@
 import pytest
 from conftest import RecordingChannels
 
-from hub.__main__ import cmd_print, main
-from hub.moysklad import FieldError, MoySklad
+from hub.__main__ import cmd_print, find_print_template, main
+from hub.moysklad import FieldError, MoySklad, MoySkladError
 from hub.settings import Settings
 
 CHAT = "-1001234567890"
@@ -44,6 +44,7 @@ async def test_order_invoice_dry_run_saves_pdf_only(fake, sent, tmp_path, capsys
     assert fake.exported == [
         "https://api.moysklad.ru/api/remap/1.2/entity/invoiceout/metadata/customtemplate/tpl-invoiceout-0"]
     assert writes(fake) == [("POST", f"entity/customerorder/{order['id']}/export")]
+    assert fake.violations == []
     ch = sent[0]
     assert ch.documents == []
     assert ch.sent == [{"kind": "telegram", "dry_run": True, "chat": CHAT,
@@ -110,3 +111,14 @@ def test_cli_template_prefix(fake, sent, monkeypatch, tmp_path, capsys):
     assert (tmp_path / "Счет покупателю с QR 0042.pdf").exists()
     assert main(["print", "orders", "0042", "--template", "Нет такого"]) == 1
     assert "нет шаблона печати" in capsys.readouterr().out
+
+
+async def test_related_template_only_as_set(fake):
+    """Шаблон invoiceout на заказе: одиночный export не по _print.md, комплект — да."""
+    order = fake.add_order("0042")
+    async with MoySklad("test-token", transport=fake.transport()) as ms:
+        tpl = await find_print_template(ms, "customerorder", "Счет покупателю лого + печать")
+        with pytest.raises(MoySkladError):
+            await ms.export("customerorder", order["id"], tpl)
+        data = await ms.export_set("customerorder", order["id"], [tpl])
+    assert data.startswith(b"%PDF") and data.endswith(b"0042-pdf")

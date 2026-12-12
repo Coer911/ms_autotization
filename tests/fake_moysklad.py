@@ -273,10 +273,21 @@ class FakeMoySklad:
             return error(404, f"Объект с UUID {id_} не найден")
         if sub == "export":
             self.exports += 1
-            self.exported.append(body["template"]["meta"]["href"])
-            assert body["template"]["meta"]["type"] in ("embeddedtemplate", "customtemplate")
+            if "templates" in body:          # комплект: всегда PDF, без extension (_print.md)
+                assert "template" not in body and "extension" not in body
+                tpls = [x["template"] for x in body["templates"]]
+                assert all(1 <= x["count"] <= 10 for x in body["templates"])
+                ext = "pdf"
+            else:
+                tpls, ext = [body["template"]], body["extension"]
+                if f"/entity/{t}/metadata/" not in tpls[0]["meta"]["href"]:
+                    self.violations.append(f"чужой шаблон без комплекта: {tpls[0]['meta']['href']}")
+                    return error(400, "шаблон другой сущности — только в комплекте")
+            for tpl in tpls:
+                assert tpl["meta"]["type"] in ("embeddedtemplate", "customtemplate")
+                self.exported.append(tpl["meta"]["href"])
             return httpx.Response(303, headers={
-                "Location": f"{BASE}/download/{obj['name']}-{body['extension']}"})
+                "Location": f"{BASE}/download/{obj['name']}-{ext}"})
         if sub == "publication":
             pubs = self.publications.setdefault(id_, [])
             if method == "POST":
