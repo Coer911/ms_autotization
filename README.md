@@ -211,9 +211,10 @@ python -m hub ask "сколько боярышника докупить на 15 
 ```bash
 python3 -m pip install -r requirements-dev.txt
 python3 -m pytest -q && ruff check .
+pipx install pre-commit && pre-commit install   # gitleaks не даст закоммитить токен
 HUB_TEST_DATABASE_URL=postgresql://hub:hub@localhost:5432/hub python3 -m pytest -q   # то же на PostgreSQL
 ```
 
 Тесты идут на поддельном МойСклад (`tests/fake_moysklad.py`) с формами ответов из
-документации. CI в `.github/workflows/ci.yml` гоняет оба варианта и собирает образ.
+документации. CI в `.github/workflows/ci.yml` ищет секреты (gitleaks), гоняет оба варианта и собирает образ.
 Новая автоматизация — скил [new-automation](.claude/skills/new-automation/SKILL.md).
