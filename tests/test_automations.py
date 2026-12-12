@@ -160,3 +160,25 @@ async def test_retry_after_dry_run_flag_change_is_skipped(fake, make_hub):
         run = await hub.storage.run("shipped", key)
         assert run.status == "skipped" and "сменился" in run.result
     assert hub.channels.messages == [] and hub.channels.sent == []
+
+
+async def test_dry_run_mode_skip_does_not_clobber_run_taken_by_other_worker(fake, make_hub):
+    from hub.storage import runs
+    hub = await make_hub({"shipped": {"uses": "notify", "entity": "demand", "state": "Отгружен",
+                                      "telegram_chats": ["-1"], "dry_run": True}})
+    d = fake.add_demand("00310")
+    key = f"{d['id']}:Отгружен"
+    await hub.storage.try_start("shipped", key, entity="demand", entity_id=d["id"],
+                                label="00310", lease=60)
+    await hub.storage.fail("shipped", key, "сбой Telegram")
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    stale = await hub.storage.due()
+    await hub.storage.finish("shipped", key, "done", "другой воркер успел")
+    hub.storage.due = lambda limit=20: _value(stale)
+    assert await hub.engine.retry_due() == []
+    assert (await hub.storage.run("shipped", key)).status == "done"
+
+
+async def _value(x):
+    return x

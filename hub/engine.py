@@ -158,8 +158,12 @@ class Engine:
                 continue
             if run.key.startswith("dry:") != self.ctx.run_key(a, "").startswith("dry:"):
                 # режим сменили после сбоя: пробный ключ не шлёт по-настоящему, боевой — не «для вида»
-                await self.ctx.storage.finish(run.automation, run.key, "skipped",
-                                              "режим dry-run сменился после сбоя — не повторяю")
+                started, _ = await self.ctx.storage.try_start(
+                    a.name, run.key, entity=run.entity, entity_id=run.entity_id,
+                    label=run.label or "", lease=self.lease)
+                if started:
+                    await self.ctx.storage.finish(run.automation, run.key, "skipped",
+                                                  "режим dry-run сменился после сбоя — не повторяю")
                 continue
             if a.scheduled:
                 slot = run.key.removeprefix("dry:").removeprefix("slot:")
