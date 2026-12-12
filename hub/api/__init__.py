@@ -209,6 +209,8 @@ def create_app(settings: Settings | None = None, *, background: bool = True,
             raw = await ms_fields.set_state(h.ms, obj.type, obj.id, name)
         except (FieldError, MoySkladError) as e:
             raise ms_errors(e) from e
+        if raw.get("dryRun"):
+            return {"id": obj.id, "name": obj.name, "state": name, "dry_run": True}
         return {"id": obj.id, "name": obj.name, "state": (raw.get("state") or {}).get("name", name)}
 
     @app.patch("/api/{kind}/{ref}/fields", dependencies=[Depends(auth)])
@@ -219,6 +221,8 @@ def create_app(settings: Settings | None = None, *, background: bool = True,
             raw = await ms_fields.set_fields(h.ms, obj.type, obj.id, body)
         except (FieldError, MoySkladError) as e:
             raise ms_errors(e) from e
+        if raw.get("dryRun"):
+            return {"id": obj.id, "name": obj.name, "fields": dict(body), "dry_run": True}
         return {"id": obj.id, "name": obj.name,
                 "fields": {k: v for k, v in from_api(obj.type, raw).attributes.items() if k in body}}
 

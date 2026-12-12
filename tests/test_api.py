@@ -104,3 +104,23 @@ def test_listing(fake, api):
     rows = api.get("/api/orders?days=7&state=Новый", headers=H).json()
     assert sorted(r["name"] for r in rows) == ["0201", "0203"]
     assert api.get("/api/nope", headers=H).status_code == 404
+
+
+def test_state_and_fields_in_dry_run_say_so(fake):
+    fake.add_field("demand", "Комментарий логиста", "string")
+    s = settings_for({}, dry_run=True)
+
+    async def factory():
+        return Hub(s, await fresh_storage(),
+                   ms=MoySklad("test-token", transport=fake.transport(), dry_run=True),
+                   channels=RecordingChannels(s))
+
+    d = fake.add_demand("00210", state="Отгружен")
+    with TestClient(create_app(s, background=False, factory=factory)) as api:
+        r = api.put("/api/shipments/00210/state", json={"state": "Доставлен"}, headers=H)
+        assert r.status_code == 200 and r.json() == {"id": d["id"], "name": "00210",
+                                                     "state": "Доставлен", "dry_run": True}
+        r = api.patch("/api/shipments/00210/fields", json={"Комментарий логиста": "ок"}, headers=H)
+        assert r.status_code == 200 and r.json()["dry_run"] is True
+    assert fake.db["demand"][d["id"]]["state"]["name"] == "Отгружен"
+    assert fake.field("demand", d["id"], "Комментарий логиста") is None
