@@ -12,37 +12,31 @@
 - Хаб, корневой Dockerfile и `logistics_sheet` не менялись
 - Живой read-only аудит TopSeller CCR/RUBY: `docs/ozon/TOPSELLER_AUDIT.md`
 
-## Блокер Dockhost
+## Dockhost — контейнер создан
 
-Создать контейнер `ozon-connect` через API/панель **не удалось из этой сессии**: в секретах Cloud Agent нет `DOCKHOST_API_TOKEN` (и при необходимости UUID проекта).  
-Нужно: токен из личного кабинета Dockhost → `Authorization: Bearer …` к `https://api.dockhost.io/v1`, проект где уже крутится `moysklad-hub`. Существующий контейнер хаба не менять. Новый проект Dockhost не создавать.
+Проект: `3fc7890b-6972-4262-bc01-38f65074d17f`  
+Контейнер: [ozon-connect](https://my.dockhost.ru/project/3fc7890b-6972-4262-bc01-38f65074d17f/container/08e81ca5-61a5-4395-9aa4-77b1e9096348) (`08e81ca5-61a5-4395-9aa4-77b1e9096348`)  
+Диск: `ozon-connect-data` 5 ГиБ → `/data`  
+Ветка сборки: `cursor/ozon-connect-readonly-d645` @ `352ca63`  
+`msgit` / `mssuka` не менялись.
 
-Параметры контейнера — `docs/ozon/DEPLOY.md`.
+Проверено через CLI: `/healthz` → ok; `/readyz` → ready, `dry_run=true`, `external_writes=blocked`, `accounts=[]`.  
+Внешний домен для ozon-connect пока не вешали (только внутренний порт 8080).
 
-## Что заполнить владельцу (секреты только в панели)
+## Что заполнить владельцу в панели ozon-connect (секреты)
 
-### Чтобы поднять контейнер без ключей Ozon (healthz)
+Одним разом, не копировать токен из msgit:
 
 | Переменная | Значение |
 |---|---|
-| `OZON_DRY_RUN` | `1` |
-| `OZON_FBS_ENABLED` | `0` |
-| `OZON_FBO_ENABLED` | `0` |
-| `OZON_DATABASE_URL` | `sqlite+aiosqlite:////data/ozon.sqlite3` |
-| `PORT` | `8080` |
-| `OZON_ACCOUNTS` | пусто |
-
-### Для живого import / FBS (после старта)
-
-| Переменная | Назначение |
-|---|---|
-| `OZON_MOYSKLAD_TOKEN` | Отдельный сотрудник МС, только чтение. Не токен `moysklad-hub` |
+| `OZON_MOYSKLAD_TOKEN` | Отдельный сотрудник МС, только чтение |
 | `OZON_ACCOUNT_CCR_CLIENT_ID` / `OZON_ACCOUNT_CCR_API_KEY` | Кабинет Ozon CCR |
 | `OZON_ACCOUNT_RUBY_CLIENT_ID` / `OZON_ACCOUNT_RUBY_API_KEY` | Кабинет Ozon RUBY |
-| `OZON_ACCOUNTS` | `CCR,RUBY` (только когда все четыре секрета заданы) |
-| `OZON_FBS_ENABLED` | `1` для круглосуточного опроса в `serve` |
+| `OZON_ACCOUNTS` | `CCR,RUBY` (только когда все ключи заданы) |
+| `OZON_FBS_ENABLED` | `1` после ключей |
 
-Маршрут (не секреты, уже из аудита) — см. `.env.ozon.example` и `TOPSELLER_AUDIT.md`.
+Уже стоят: `OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`, `OZON_DATABASE_URL=sqlite+…/data/ozon.sqlite3`, `PORT=8080`.  
+Маршрут (не секреты) — из `.env.ozon.example` / `TOPSELLER_AUDIT.md`.
 
 ## После появления ключей
 
@@ -51,4 +45,4 @@
 3. Сверка артикулов и отчёт о расхождениях  
 4. Пилот записи — только после отдельного разрешения
 
-TopSeller не отключать. Push не менять. Запись в МойСклад запрещена.
+TopSeller не отключать. Push не менять. Запись в МойСклад запрещена. Merge без разрешения не выполнять.
