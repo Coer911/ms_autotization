@@ -9,6 +9,7 @@ import pytest
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_plan import plan_account, run_plan
+from ozon_connect.fbs_policy import DELIVERED_STATE
 from ozon_connect.mapping import Link
 from ozon_connect.settings import Account, Route, Settings
 from ozon_connect.store import Store
@@ -83,7 +84,7 @@ def _seed(store: Store, *, offer_id: str = "ART-1", mapped: bool = True) -> None
          "uuid": PROJECT, "status": "matched", "checked_at": NOW},
         {"account_id": "CCR", "role": "store", "name": "FBS",
          "uuid": STORE, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "customerorder_state", "name": "Доставлен",
+        {"account_id": "CCR", "role": "customerorder_state", "name": DELIVERED_STATE,
          "uuid": STATE, "status": "matched", "checked_at": NOW},
     ])
 
