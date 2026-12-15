@@ -23,24 +23,35 @@
 Проверено через CLI: `/healthz` → ok; `/readyz` → ready, `dry_run=true`, `external_writes=blocked`, `accounts=[]`.  
 Внешний домен для ozon-connect пока не вешали (только внутренний порт 8080).
 
-## Что заполнить владельцу в панели ozon-connect (секреты)
+## MVP: только CCR (RUBY вне скоупа)
 
-Одним разом, не копировать токен из msgit:
+На контейнере уже выставлены маршруты CCR (не секреты):
+
+- `OZON_ACCOUNT_CCR_ORGANIZATION` = ИП Краснояров Данил Сергеевич
+- `OZON_ACCOUNT_CCR_PROJECT` = OZON FBS CCR
+- `OZON_ACCOUNT_CCR_STORE` = К 49 (СКЛАД ГОТОВАЯ ПРОДУКЦИЯ)
+- `OZON_ACCOUNT_CCR_COUNTERPARTY` = ООО "ИНТЕРНЕТ РЕШЕНИЯ" ПЕРЕМЕЩНИЕ  $
+
+`OZON_ACCOUNT_RUBY_*` на контейнере нет.  
+`OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`, `OZON_DATABASE_URL=sqlite+…/data/ozon.sqlite3`, `PORT=8080`.  
+Пока секретов нет: `OZON_ACCOUNTS=` (пусто), `OZON_FBS_ENABLED=0`.  
+Health: `/healthz` ok, `/readyz` ready (`dry_run=true`, `fbs_enabled=false`, `accounts=[]`).
+
+## Что заполнить владельцу (3 секрета)
+
+Не копировать токен из msgit. После заполнения всех трёх — одним разом:
 
 | Переменная | Значение |
 |---|---|
 | `OZON_MOYSKLAD_TOKEN` | Отдельный сотрудник МС, только чтение |
-| `OZON_ACCOUNT_CCR_CLIENT_ID` / `OZON_ACCOUNT_CCR_API_KEY` | Кабинет Ozon CCR |
-| `OZON_ACCOUNT_RUBY_CLIENT_ID` / `OZON_ACCOUNT_RUBY_API_KEY` | Кабинет Ozon RUBY |
-| `OZON_ACCOUNTS` | `CCR,RUBY` (только когда все ключи заданы) |
-| `OZON_FBS_ENABLED` | `1` после ключей |
-
-Уже стоят: `OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`, `OZON_DATABASE_URL=sqlite+…/data/ozon.sqlite3`, `PORT=8080`.  
-Маршрут (не секреты) — из `.env.ozon.example` / `TOPSELLER_AUDIT.md`.
+| `OZON_ACCOUNT_CCR_CLIENT_ID` | Кабинет Ozon CCR |
+| `OZON_ACCOUNT_CCR_API_KEY` | Кабинет Ozon CCR |
+| `OZON_ACCOUNTS` | `CCR` |
+| `OZON_FBS_ENABLED` | `1` |
 
 ## После появления ключей
 
-1. `import` + `report` по CCR и RUBY  
+1. `import` + `report` только по CCR  
 2. `fbs-poll` / `fbs-reconcile` / `fbs-report` / `fbs-plan`  
 3. Сверка артикулов и отчёт о расхождениях  
 4. Пилот записи — только после отдельного разрешения
