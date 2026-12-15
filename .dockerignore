@@ -3,4 +3,17 @@
 !hub/**
 !config.yaml
 !requirements.txt
+!ozon_connect/
+!ozon_connect/**
+**/.env
+**/.env.*
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite3-journal
+**/*.db
 **/__pycache__
+**/*.pyc
+**/.git
+**/.git/**
+**/*.pem
+**/*.key

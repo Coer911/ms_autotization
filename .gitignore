@@ -1,6 +1,11 @@
 data/
 .env
+.env.*
+!.env.example
+!.env.ozon.example
 __pycache__/
 .pytest_cache/
 .ruff_cache/
 *service-account*.json
+*.sqlite3
+*.db
