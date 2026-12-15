@@ -93,7 +93,7 @@ def test_plan_candidate_when_mapping_and_directory_ready(tmp_path):
     store = Store(path)
     try:
         _seed(store)
-        report = plan_account(store, "CCR", counterparty="ИНТЕРНЕТ РЕШЕНИЯ")
+        report = plan_account(store, "CCR", _settings(path, counterparty="ИНТЕРНЕТ РЕШЕНИЯ").accounts[0].route)
     finally:
         store.close()
     assert report["totals"] == {"postings": 1, "candidate": 1, "blocked": 0, "skip": 0}
@@ -110,7 +110,7 @@ def test_plan_blocks_unmapped_offer(tmp_path):
     store = Store(path)
     try:
         _seed(store, mapped=False)
-        report = plan_account(store, "CCR", counterparty="X")
+        report = plan_account(store, "CCR", _settings(path, counterparty="X").accounts[0].route)
     finally:
         store.close()
     row = report["postings"][0]
@@ -126,11 +126,27 @@ def test_plan_skips_cancelled(tmp_path):
         raw = _posting(status="cancelled")
         row = seal("CCR", poll_row("CCR", raw), NOW, route)
         store.record_fbs(row)
-        report = plan_account(store, "CCR", counterparty="X")
+        report = plan_account(store, "CCR", route)
     finally:
         store.close()
     assert report["postings"][0]["verdict"] == "skip"
     assert report["postings"][0]["blockers"] == ["outcome_cancelled"]
+
+
+def test_plan_recomputes_route_after_settings_change(tmp_path):
+    """Повторный poll с тем же фактом не обновляет route_ready; план смотрит текущий Route."""
+    path = tmp_path / "ozon.sqlite3"
+    store = Store(path)
+    try:
+        _seed(store)
+        stale = Route("", "", "", (("10", "FBS"),), "X")
+        assert plan_account(store, "CCR", stale)["postings"][0]["verdict"] == "blocked"
+        fresh = Route("ООО Ромашка", "Ozon", "Основной", (("10", "FBS"),), "X")
+        assert plan_account(store, "CCR", fresh)["postings"][0]["verdict"] == "candidate"
+        # Снимок в базе по-прежнему может быть «готовым» от первого опроса.
+        assert store.posting("CCR", "5001-1")["route_ready"] == 1
+    finally:
+        store.close()
 
 
 def test_run_plan_cli_text(tmp_path):

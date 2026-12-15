@@ -188,20 +188,24 @@ def _key(row: dict) -> str:
     return hashlib.sha256(fact.encode()).hexdigest()
 
 
-def _apply_route(row: dict, route: Route | None) -> None:
+def resolve_route(route: Route | None, warehouse_id: str = "") -> dict:
+    """Актуальные поля маршрута. Для плана не брать устаревший route_ready из снимка."""
     if route is None:
-        row["organization"] = ""
-        row["project"] = ""
-        row["ms_store"] = ""
-        row["route_ready"] = 0
-        return
+        return {"organization": "", "project": "", "ms_store": "", "route_ready": 0}
     mapping = dict(route.warehouse_stores)
-    warehouse = row.get("warehouse_id") or ""
+    warehouse = warehouse_id or ""
     exact = not (warehouse and mapping and warehouse not in mapping)
-    row["organization"] = route.organization
-    row["project"] = route.project
-    row["ms_store"] = mapping.get(warehouse, route.store) if warehouse else route.store
-    row["route_ready"] = 1 if route.ready and exact else 0
+    store = mapping.get(warehouse, route.store) if warehouse else route.store
+    return {
+        "organization": route.organization,
+        "project": route.project,
+        "ms_store": store,
+        "route_ready": 1 if route.ready and exact else 0,
+    }
+
+
+def _apply_route(row: dict, route: Route | None) -> None:
+    row.update(resolve_route(route, row.get("warehouse_id") or ""))
 
 
 def _cancel_id(posting: dict) -> str:

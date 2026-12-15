@@ -1,6 +1,7 @@
 """План будущей записи FBS в МойСклад. POST и PUT не вызываются.
 
 Команда смотрит снимок очереди, карту артикулов и справочник UUID.
+Маршрут пересчитывается из текущих настроек: route_ready в снимке может устареть.
 Запись наружу по-прежнему закрыта (Settings.external_writes_allowed=False).
 """
 
@@ -10,19 +11,21 @@ import json
 from collections import Counter
 
 from ozon_connect.errors import OzonError
+from ozon_connect.fbs_events import resolve_route
+from ozon_connect.settings import Route
 from ozon_connect.store import Store
 
 # Лист логистики хаба берёт заказы покупателя в статусе сборки. Имя статуса
 # в этот пакет не копируем: хаб не меняем, запись ещё закрыта.
 
 
-def plan_account(store: Store, account_id: str, *, counterparty: str = "") -> dict:
+def plan_account(store: Store, account_id: str, route: Route) -> dict:
     """Сводка по кабинету без сети. Секреты и имена покупателей не печатаются."""
     mappings = store.load_mappings(account_id)
     directory = {(row["role"], row["name"]): dict(row) for row in store.directory(account_id)}
     postings = [dict(row) for row in store.postings(account_id)]
     rows = [
-        plan_posting(store, posting, mappings, directory, counterparty=counterparty)
+        plan_posting(store, posting, mappings, directory, route)
         for posting in postings
     ]
     counts = Counter(row["verdict"] for row in rows)
@@ -44,8 +47,7 @@ def plan_posting(
     posting: dict,
     mappings: dict,
     directory: dict,
-    *,
-    counterparty: str = "",
+    route: Route,
 ) -> dict:
     number = posting["posting_number"]
     account_id = posting["account_id"]
@@ -55,7 +57,7 @@ def plan_posting(
         "hub_route_sheet_unresolved",
         "topseller_unverified",
     ]
-    if not counterparty.strip():
+    if not route.counterparty.strip():
         warnings.append("counterparty_unset")
 
     if posting["outcome"] in {"cancelled", "loss"}:
@@ -64,9 +66,10 @@ def plan_posting(
             ["outcome_" + posting["outcome"]], warnings, [],
         )
 
-    if not posting["route_ready"]:
+    resolved = resolve_route(route, posting.get("warehouse_id") or "")
+    if not resolved["route_ready"]:
         blockers.append("route_not_ready")
-    blockers.extend(_directory_gaps(posting, directory))
+    blockers.extend(_directory_gaps(resolved, directory))
 
     lines, line_blockers = _lines(store, account_id, posting["event_key"], mappings)
     blockers.extend(line_blockers)
@@ -116,19 +119,19 @@ def run_plan(settings, account: str | None) -> str:
     try:
         chunks = []
         for item in chosen:
-            report = plan_account(store, item.id, counterparty=item.route.counterparty)
+            report = plan_account(store, item.id, item.route)
             chunks.append(format_plan(report))
         return "".join(chunks)
     finally:
         store.close()
 
 
-def _directory_gaps(posting: dict, directory: dict) -> list[str]:
+def _directory_gaps(resolved: dict, directory: dict) -> list[str]:
     gaps: list[str] = []
     checks = (
-        ("organization", posting.get("organization") or ""),
-        ("project", posting.get("project") or ""),
-        ("store", posting.get("ms_store") or ""),
+        ("organization", resolved.get("organization") or ""),
+        ("project", resolved.get("project") or ""),
+        ("store", resolved.get("ms_store") or ""),
     )
     for role, name in checks:
         if not name:
