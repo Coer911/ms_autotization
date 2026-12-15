@@ -51,6 +51,17 @@ def _keep(account: str, raw: dict, moment: str, route: Route | None = None) -> d
     return seal(account, poll_row(account, raw), moment, route)
 
 
+def test_poll_accepts_numeric_price():
+    raw = _posting("100", "awaiting_packaging")
+    raw["products"][0]["price"] = 0
+    raw["products"].append({**raw["products"][0], "offer_id": "ART-2", "price": 1390.5})
+    lines = json.loads(poll_row("CCR", raw)["lines_json"])
+    assert [line["price"] for line in lines] == ["0", "1390.5"]
+    raw["products"][0]["price"] = True
+    with pytest.raises(OzonError):
+        poll_row("CCR", raw)
+
+
 def test_report_lists_unmatched_and_does_not_create_database(tmp_path):
     missing = tmp_path / "нет.sqlite3"
     with pytest.raises(OzonError) as caught:

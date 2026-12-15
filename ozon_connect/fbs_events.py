@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from decimal import Decimal
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_policy import classify, loss_plan
@@ -278,6 +279,8 @@ def _poll_lines(products: object) -> str:
         price = item.get("price", "")
         if price is None:
             price = ""
+        if isinstance(price, (int, float)) and not isinstance(price, bool):
+            price = str(Decimal(str(price)))
         if not isinstance(price, str):
             raise OzonError(f"price товара {index} должна быть строкой", "FBS")
         currency = item.get("currency_code", "")
