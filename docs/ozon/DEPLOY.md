@@ -36,22 +36,28 @@ docker build -t ozon-connect -f ozon_connect/Dockerfile .
 
 Поля диска в опубликованном примере `dockhost.yaml` нет, размер задаётся в панели. Не монтировать сюда диск `moysklad-hub`: там `hub.sqlite3`. В `dockhost.yaml` хаба второй контейнер нарочно не добавлен, чтобы влитие PR не переключило рабочий контейнер.
 
+## API Dockhost (если есть токен)
+
+Базовый URL: `https://api.dockhost.io/v1`. Заголовок: `Authorization: Bearer <DOCKHOST_API_TOKEN>`.  
+Токен и UUID проекта — только в секретах окружения/панели, не в git и не в чат.
+
+Порядок (существующий `moysklad-hub` не трогать):
+
+1. `GET /v1/projects` — найти проект MS Automation, запомнить `projectId`.
+2. `POST /v1/project/{projectId}/volume` — диск `ozon-connect-data`, `size: "5GiB"`, `type: "ssd"`, `mode: "rwo"`.
+3. `POST /v1/project/{projectId}/repository` — имя `ozon-connect`, url репозитория, `branch: cursor/ozon-connect-readonly-d645` (пока PR не влит), `dockerFile: ozon_connect/Dockerfile`, `dockerContext: .`, `cpu: 1`, `cpuFraction: 100`, `memory: 1073741824`. Без `dockerArgs` с секретами.
+4. Дождаться сборки / `POST /v1/repository/{id}/build`.
+5. `POST /v1/project/{projectId}/container` — имя `ozon-connect`, image из собранного репозитория, `replicas: 1`, `cpu: 1`, `cpuFraction: 100`, `memory: 1073741824`, `ports: ["8080/TCP"]`, `volumes: [{name: ozon-connect-data, mountPath: /data}]`, переменные из таблицы ниже (секреты пустые или уже подставленные в панели).
+
+Без `DOCKHOST_API_TOKEN` агент контейнер создать не может — только инструкция в панели по таблице выше.
+
 ## Переменные
 
 Скопировать имена из `.env.ozon.example`. Секреты только в панели.
 
-`OZON_ACCOUNTS=CCR` вместе с пустыми `OZON_ACCOUNT_CCR_CLIENT_ID` и `OZON_ACCOUNT_CCR_API_KEY` процесс не запускает. Пока ключей нет, оставьте `OZON_ACCOUNTS` пустым: поднимутся `/healthz` и `/readyz`. Имя CCR, оба ключа Ozon и токен сотрудника МойСклад с правом чтения ставьте одним разом.
+`OZON_ACCOUNTS=CCR` вместе с пустыми `OZON_ACCOUNT_CCR_CLIENT_ID` и `OZON_ACCOUNT_CCR_API_KEY` процесс не запускает. Пока ключей нет, оставьте `OZON_ACCOUNTS` пустым: поднимутся `/healthz` и `/readyz`. Имя кабинета, оба ключа Ozon и токен сотрудника МойСклад с правом чтения ставьте одним разом.
 
-Маршрут кабинета, когда будут известны точные названия в МойСклад:
-
-```
-OZON_ACCOUNT_CCR_ORGANIZATION=
-OZON_ACCOUNT_CCR_PROJECT=
-OZON_ACCOUNT_CCR_STORE=
-OZON_ACCOUNT_CCR_WAREHOUSE_STORES=
-```
-
-Пустой маршрут опрос не запрещает. Строка без организации, проекта и склада помечается и для будущей записи не годится. Несколько складов: `id склада Ozon=название склада МойСклад`, пары через запятую. Запятая и `=` в названии склада не разбираются.
+Маршрут кабинетов уже снят с TopSeller (`docs/ozon/TOPSELLER_AUDIT.md`). Пример имён — в `.env.ozon.example`. Пустой маршрут опрос не запрещает; для будущей записи нужны организация, проект и склад.
 
 `OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`. Пока ключей нет, `OZON_FBS_ENABLED=0`: процесс не ходит в API. Когда ключи кабинета заданы, поставьте `OZON_FBS_ENABLED=1`. Тогда `serve` каждые 5 минут читает заказы и незавершённые отправления, сверяет имена с МойСклад, если есть отдельный токен чтения, и обновляет `/data/ozon.sqlite3.bak`. Подписку Push это не меняет. В `/readyz` поле `observer` равно `fbs-5m`, а `database` остаётся `not_opened`: HTTP-обработчик файл не открывает.
 

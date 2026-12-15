@@ -1,6 +1,6 @@
 # Ozon Connect: статус по issue #10
 
-Дата: 15.12.2026 (Europe/Berlin). Запись в МойСклад закрыта.
+Дата: 15.12.2026 (Europe/Berlin). Запись в МойСклад закрыта. Merge не выполнять без разрешения.
 
 ## Готово в коде (PR #11)
 
@@ -10,27 +10,45 @@
 - `ms-check` читает UUID справочника, POST/PUT нет
 - `fbs-plan` — план будущей записи по снимку, без сети и без POST
 - Хаб, корневой Dockerfile и `logistics_sheet` не менялись
+- Живой read-only аудит TopSeller CCR/RUBY: `docs/ozon/TOPSELLER_AUDIT.md`
 
-## Что нужно от владельца, чтобы двигаться дальше
+## Блокер Dockhost
 
-1. Влить PR #11 (или подтвердить ветку) и создать контейнер `ozon-connect` на Dockhost — `docs/ozon/DEPLOY.md`. Существующий хаб не трогать.
-2. Секреты только в панели: `OZON_ACCOUNT_CCR_CLIENT_ID`, `OZON_ACCOUNT_CCR_API_KEY`, `OZON_MOYSKLAD_TOKEN` (отдельный сотрудник, чтение).
-3. Имена маршрута: `ORGANIZATION`, `PROJECT`, `STORE`, при необходимости `WAREHOUSE_STORES` и `COUNTERPARTY`.
-4. Живая сверка TopSeller: в карточке МС заполнен `article`, а не только `code`.
-5. Решение по `logistics_sheet`: исключить заказы Ozon или дать им другой стартовый статус. Иначе лист логистики заберёт их как обычные.
-6. Завести/сверить статус заказа покупателя «Доставлен».
+Создать контейнер `ozon-connect` через API/панель **не удалось из этой сессии**: в секретах Cloud Agent нет `DOCKHOST_API_TOKEN` (и при необходимости UUID проекта).  
+Нужно: токен из личного кабинета Dockhost → `Authorization: Bearer …` к `https://api.dockhost.io/v1`, проект где уже крутится `moysklad-hub`. Существующий контейнер хаба не менять. Новый проект Dockhost не создавать.
 
-После этого: dry-run живого `import` + `fbs-poll` + `fbs-plan`, потом пилот создания `customerorder` только FBS.
+Параметры контейнера — `docs/ozon/DEPLOY.md`.
 
-## Команды после старта контейнера
+## Что заполнить владельцу (секреты только в панели)
 
-```bash
-python -m ozon_connect import --account CCR
-python -m ozon_connect report --account CCR
-python -m ozon_connect fbs-poll --account CCR --days 7
-python -m ozon_connect fbs-reconcile
-python -m ozon_connect ms-check
-python -m ozon_connect fbs-plan --account CCR
-```
+### Чтобы поднять контейнер без ключей Ozon (healthz)
 
-`fbs-plan` печатает `candidate` / `blocked` / `skip`. `candidate` не означает разрешение на запись: код по-прежнему `external_writes=blocked`.
+| Переменная | Значение |
+|---|---|
+| `OZON_DRY_RUN` | `1` |
+| `OZON_FBS_ENABLED` | `0` |
+| `OZON_FBO_ENABLED` | `0` |
+| `OZON_DATABASE_URL` | `sqlite+aiosqlite:////data/ozon.sqlite3` |
+| `PORT` | `8080` |
+| `OZON_ACCOUNTS` | пусто |
+
+### Для живого import / FBS (после старта)
+
+| Переменная | Назначение |
+|---|---|
+| `OZON_MOYSKLAD_TOKEN` | Отдельный сотрудник МС, только чтение. Не токен `moysklad-hub` |
+| `OZON_ACCOUNT_CCR_CLIENT_ID` / `OZON_ACCOUNT_CCR_API_KEY` | Кабинет Ozon CCR |
+| `OZON_ACCOUNT_RUBY_CLIENT_ID` / `OZON_ACCOUNT_RUBY_API_KEY` | Кабинет Ozon RUBY |
+| `OZON_ACCOUNTS` | `CCR,RUBY` (только когда все четыре секрета заданы) |
+| `OZON_FBS_ENABLED` | `1` для круглосуточного опроса в `serve` |
+
+Маршрут (не секреты, уже из аудита) — см. `.env.ozon.example` и `TOPSELLER_AUDIT.md`.
+
+## После появления ключей
+
+1. `import` + `report` по CCR и RUBY  
+2. `fbs-poll` / `fbs-reconcile` / `fbs-report` / `fbs-plan`  
+3. Сверка артикулов и отчёт о расхождениях  
+4. Пилот записи — только после отдельного разрешения
+
+TopSeller не отключать. Push не менять. Запись в МойСклад запрещена.
