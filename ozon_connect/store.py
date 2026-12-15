@@ -154,8 +154,17 @@ CREATE TABLE IF NOT EXISTS ms_directory (
 
 class Store:
     def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(path)
+        except (OSError, sqlite3.Error) as error:
+            from ozon_connect.errors import OzonError
+
+            raise OzonError(
+                f"не открыть SQLite {path}: {error}. "
+                "Проверьте права на /data (volume часто root, нужен entrypoint chown)",
+                "DATABASE",
+            ) from error
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=5000")

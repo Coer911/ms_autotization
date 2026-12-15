@@ -51,9 +51,16 @@ Health: `/healthz` ok, `/readyz` ready (`dry_run=true`, `fbs_enabled=false`, `ac
 
 ## После появления ключей
 
-1. `import` + `report` только по CCR  
-2. `fbs-poll` / `fbs-reconcile` / `fbs-report` / `fbs-plan`  
-3. Сверка артикулов и отчёт о расхождениях  
-4. Пилот записи — только после отдельного разрешения
+Секреты владелец заполнил. На контейнере выставлено `OZON_ACCOUNTS=CCR`, `OZON_FBS_ENABLED=1`, `OZON_DRY_RUN=1`.  
+Первый `import` упал: `unable to open database file` — volume `/data` без прав для uid 10001.  
+Фикс в образе: `ozon_connect/entrypoint.sh` (chown `/data` → ozon). Нужна пересборка контейнера и повторный прогон.
+
+1. Пересобрать `ozon-connect` с новым образом  
+2. `import` + `report` только по CCR  
+3. `fbs-poll` / `fbs-reconcile` / `fbs-report` / `fbs-plan`  
+4. Сверка артикулов и отчёт о расхождениях  
+5. Пилот записи — только после отдельного разрешения
+
+Mac self-hosted worker для Dockhost CLI сейчас offline — после `agent worker start` добьём live-прогон.
 
 TopSeller не отключать. Push не менять. Запись в МойСклад запрещена. Merge без разрешения не выполнять.

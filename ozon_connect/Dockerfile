@@ -24,10 +24,14 @@ RUN pip install --no-cache-dir -r /tmp/requirements-ozon.txt \
 COPY hub/__init__.py /app/hub/__init__.py
 COPY hub/moysklad /app/hub/moysklad
 COPY ozon_connect/*.py /app/ozon_connect/
+COPY ozon_connect/entrypoint.sh /entrypoint.sh
+RUN chmod 755 /entrypoint.sh
 
-USER ozon
+# Без USER: entrypoint стартует от root, chown /data (volume затирает chown из образа),
+# затем setpriv/runuser до uid 10001. Иначе SQLite: unable to open database file.
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"]
+ENTRYPOINT ["/entrypoint.sh"]
 CMD ["python", "-m", "ozon_connect", "serve"]

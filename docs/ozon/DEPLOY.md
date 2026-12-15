@@ -61,6 +61,8 @@ docker build -t ozon-connect -f ozon_connect/Dockerfile .
 
 `OZON_DRY_RUN=1`, `OZON_FBO_ENABLED=0`. Пока ключей нет, `OZON_FBS_ENABLED=0`: процесс не ходит в API. Когда ключи кабинета заданы, поставьте `OZON_FBS_ENABLED=1`. Тогда `serve` каждые 5 минут читает заказы и незавершённые отправления, сверяет имена с МойСклад, если есть отдельный токен чтения, и обновляет `/data/ozon.sqlite3.bak`. Подписку Push это не меняет. В `/readyz` поле `observer` равно `fbs-5m`, а `database` остаётся `not_opened`: HTTP-обработчик файл не открывает.
 
+Диск `ozon-connect-data` при монтировании в `/data` часто принадлежит root и затирает `chown` из Dockerfile. Образ стартует через `entrypoint.sh`: от root делает `chown ozon:ozon /data`, затем падает до uid 10001. Если после деплоя `import` пишет `unable to open database file`, пересоберите образ с этим entrypoint или временно выполните от root `chown -R 10001:10001 /data`.
+
 ## После старта
 
 ```bash

@@ -25,6 +25,21 @@ def test_sqlite_url_is_only_a_path():
     assert sqlite_path("sqlite+aiosqlite:////data/ozon.sqlite3").as_posix() == "/data/ozon.sqlite3"
 
 
+def test_store_permission_error_is_typed(tmp_path, monkeypatch):
+    from ozon_connect.store import Store
+
+    path = tmp_path / "locked" / "ozon.sqlite3"
+
+    def boom(*_args, **_kwargs):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr("pathlib.Path.mkdir", boom)
+    with pytest.raises(OzonError) as caught:
+        Store(path)
+    assert caught.value.code == "DATABASE"
+    assert "/data" in str(caught.value) or "entrypoint" in str(caught.value)
+
+
 def test_defaults_block_writes(monkeypatch):
     _clear(monkeypatch)
     settings = load_settings()
