@@ -152,14 +152,30 @@ CREATE TABLE IF NOT EXISTS ms_directory (
 """
 
 
+_OZON_UID = 10001
+_OZON_GID = 10001
+
+
+def own_db_files(path: Path) -> None:
+    """Если команда запущена от root (docker exec мимо entrypoint), отдать файлы uid 10001.
+
+    serve падает до ozon через entrypoint; root-owned sqlite/-wal/-shm ломают опрос.
+    """
+    if os.geteuid() != 0:
+        return
+    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
+        if candidate.exists():
+            os.chown(candidate, _OZON_UID, _OZON_GID)
+    if path.parent.exists():
+        os.chown(path.parent, _OZON_UID, _OZON_GID)
+
+
 class Store:
     def __init__(self, path: Path):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(path)
         except (OSError, sqlite3.Error) as error:
-            from ozon_connect.errors import OzonError
-
             raise OzonError(
                 f"не открыть SQLite {path}: {error}. "
                 "Проверьте права на /data (volume часто root, нужен entrypoint chown)",
@@ -175,6 +191,7 @@ class Store:
             ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory")),
         )
         self.conn.commit()
+        own_db_files(path)
 
     def close(self) -> None:
         self.conn.close()
@@ -524,6 +541,7 @@ def backup_file(source: Path, dest: Path) -> None:
         dst.close()
         src.close()
     os.replace(temporary, dest)
+    own_db_files(dest)
 
 
 def restore_file(backup: Path, target: Path) -> None:

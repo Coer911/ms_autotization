@@ -7,6 +7,7 @@ import socket
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,24 @@ def test_store_permission_error_is_typed(tmp_path, monkeypatch):
         Store(path)
     assert caught.value.code == "DATABASE"
     assert "/data" in str(caught.value) or "entrypoint" in str(caught.value)
+
+
+def test_own_db_files_chowns_when_root(tmp_path, monkeypatch):
+    from ozon_connect import store as store_mod
+
+    path = tmp_path / "ozon.sqlite3"
+    path.write_text("x", encoding="utf-8")
+    wal = Path(f"{path}-wal")
+    wal.write_text("w", encoding="utf-8")
+    seen: list[tuple[object, int, int]] = []
+
+    monkeypatch.setattr(store_mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(store_mod.os, "chown", lambda p, u, g: seen.append((p, u, g)))
+    store_mod.own_db_files(path)
+    owned = {str(item[0]) for item in seen}
+    assert str(path) in owned
+    assert str(wal) in owned
+    assert all(item[1] == 10001 and item[2] == 10001 for item in seen)
 
 
 def test_defaults_block_writes(monkeypatch):

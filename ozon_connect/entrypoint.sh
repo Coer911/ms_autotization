@@ -1,6 +1,7 @@
 #!/bin/sh
 # Volume /data на Dockhost часто принадлежит root и затирает chown из образа.
 # Стартуем от root (без USER в Dockerfile), чиним владельца, затем падаем до ozon.
+# docker exec мимо ENTRYPOINT: всегда зовите /entrypoint.sh python -m ozon_connect …
 set -eu
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p /data
