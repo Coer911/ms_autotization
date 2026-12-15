@@ -277,13 +277,17 @@ def _poll_lines(products: object) -> str:
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 0:
             raise OzonError(f"quantity товара {index} должно быть целым", "FBS")
         price = item.get("price", "")
+        currency = item.get("currency_code", "")
+        if isinstance(price, dict):
+            if not currency:
+                currency = price.get("currency", "")
+            price = price.get("amount", "")
         if price is None:
             price = ""
         if isinstance(price, (int, float)) and not isinstance(price, bool):
             price = str(Decimal(str(price)))
         if not isinstance(price, str):
-            raise OzonError(f"price товара {index} должна быть строкой", "FBS")
-        currency = item.get("currency_code", "")
+            raise OzonError(f"price товара {index} должна быть строкой, числом или amount", "FBS")
         if currency is None:
             currency = ""
         if not isinstance(currency, str) or len(currency) > 8:

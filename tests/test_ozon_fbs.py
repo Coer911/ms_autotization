@@ -51,12 +51,22 @@ def _keep(account: str, raw: dict, moment: str, route: Route | None = None) -> d
     return seal(account, poll_row(account, raw), moment, route)
 
 
-def test_poll_accepts_numeric_price():
+def test_poll_accepts_price_formats():
     raw = _posting("100", "awaiting_packaging")
     raw["products"][0]["price"] = 0
     raw["products"].append({**raw["products"][0], "offer_id": "ART-2", "price": 1390.5})
     lines = json.loads(poll_row("CCR", raw)["lines_json"])
     assert [line["price"] for line in lines] == ["0", "1390.5"]
+    del raw["products"][1]
+    del raw["products"][0]["currency_code"]
+    raw["products"][0]["price"] = {"amount": 845.0, "currency": "RUB"}
+    line = json.loads(poll_row("CCR", raw)["lines_json"])[0]
+    assert (line["price"], line["currency_code"]) == ("845.0", "RUB")
+    raw["products"][0]["price"] = {"amount": "845.00", "currency": "RUB"}
+    assert json.loads(poll_row("CCR", raw)["lines_json"])[0]["price"] == "845.00"
+    raw["products"][0]["price"] = {"amount": [1]}
+    with pytest.raises(OzonError):
+        poll_row("CCR", raw)
     raw["products"][0]["price"] = True
     with pytest.raises(OzonError):
         poll_row("CCR", raw)
