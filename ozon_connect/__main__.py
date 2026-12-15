@@ -1,4 +1,4 @@
-"""Точка входа: python -m ozon_connect serve | import | report | fbs-poll | fbs-report | fbs-compare."""
+"""Точка входа: serve | import | report | fbs-poll | fbs-plan | fbs-report | fbs-compare."""
 
 from __future__ import annotations
 
@@ -29,6 +29,11 @@ def main(argv: list[str] | None = None) -> int:
     fbs_report = sub.add_parser("fbs-report", help="что уже лежит в очереди FBS, без внешних запросов")
     fbs_report.add_argument("--account", default="")
     fbs_report.add_argument("--limit", type=int, default=50)
+    plan_parser = sub.add_parser(
+        "fbs-plan",
+        help="план будущей записи в МойСклад по снимку; POST не вызывается",
+    )
+    plan_parser.add_argument("--account", default="")
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
@@ -77,6 +82,11 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.report import run_fbs_report
 
         print(run_fbs_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbs-plan":
+        from ozon_connect.fbs_plan import run_plan
+
+        print(run_plan(settings, account=args.account or None), end="")
         return 0
     if args.cmd == "fbs-compare":
         from ozon_connect.report import load_compare_file, run_compare

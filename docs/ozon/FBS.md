@@ -14,7 +14,10 @@
 python -m ozon_connect fbs-poll --account CCR --days 7
 python -m ozon_connect fbs-reconcile
 python -m ozon_connect fbs-report --account CCR
+python -m ozon_connect fbs-plan --account CCR
 ```
+
+`fbs-plan` не ходит в сеть и не пишет в МойСклад. Показывает, каким отправлениям хватает маршрута, UUID справочника и `matched`-связей по строкам.
 
 Опрос новых отправлений: `POST /v4/posting/fbs/list`. `limit` 100, `sort_dir` ASC, курсор, период не длиннее 7 суток в одном запросе. `with.analytics_data`, `barcodes`, `financial_data`, `legal_info` выключены. Ответ v4 лежит в `postings`, `has_next`, `cursor` на верхнем уровне. Конверт `result`, как у v3, отвергается. `/v3/posting/fbs/list` и `/v3/posting/fbs/unfulfilled/list` не вызываются. Сборка, перевозка, остатки, цены и возвраты не вызываются.
 

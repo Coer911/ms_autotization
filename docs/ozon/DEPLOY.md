@@ -72,8 +72,9 @@ python -m ozon_connect report --account CCR
 python -m ozon_connect fbs-poll --account CCR --days 7
 python -m ozon_connect fbs-reconcile
 python -m ozon_connect fbs-report --account CCR
+python -m ozon_connect fbs-plan --account CCR
 python -m ozon_connect ms-check
 python -m ozon_connect backup
 ```
 
-`import` нужен токен МойСклад и ключ Ozon. Он пишет только `/data/ozon.sqlite3`. `report` сеть не вызывает. `fbs-poll` один проход `POST /v4/posting/fbs/list` и при обрыве не двигает границу уже прочитанного. `fbs-reconcile` читает незавершённые по сроку сборки и эту границу не двигает. `ms-check` только читает справочник. `backup` снимает копию уже существующего файла.
+`import` нужен токен МойСклад и ключ Ozon. Он пишет только `/data/ozon.sqlite3`. `report` сеть не вызывает. `fbs-poll` один проход `POST /v4/posting/fbs/list` и при обрыве не двигает границу уже прочитанного. `fbs-reconcile` читает незавершённые по сроку сборки и эту границу не двигает. `fbs-plan` смотрит снимок и карту артикулов: готов ли заказ к будущей записи; POST в МойСклад не делает. `ms-check` только читает справочник. `backup` снимает копию уже существующего файла. Чеклист владельца: `docs/ozon/STATUS.md`.

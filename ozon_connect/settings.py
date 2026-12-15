@@ -42,6 +42,7 @@ class Route:
     project: str = ""
     store: str = ""
     warehouse_stores: tuple[tuple[str, str], ...] = ()
+    counterparty: str = ""
 
     @property
     def ready(self) -> bool:
@@ -150,4 +151,5 @@ def _route(suffix: str) -> Route:
         project=_clean_label(os.environ.get(prefix + "PROJECT", ""), "проект"),
         store=_clean_label(os.environ.get(prefix + "STORE", ""), "склад"),
         warehouse_stores=tuple(pairs),
+        counterparty=_clean_label(os.environ.get(prefix + "COUNTERPARTY", ""), "контрагент"),
     )
