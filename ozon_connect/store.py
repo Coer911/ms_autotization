@@ -163,11 +163,11 @@ def own_db_files(path: Path) -> None:
     """
     if os.geteuid() != 0:
         return
-    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
-        if candidate.exists():
-            os.chown(candidate, _OZON_UID, _OZON_GID)
-    if path.parent.exists():
-        os.chown(path.parent, _OZON_UID, _OZON_GID)
+    # uid 10001 может подложить symlink: от root нельзя chown за пределы тома.
+    for candidate in (path.parent, path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
+        if candidate.is_symlink() or not candidate.exists():
+            continue
+        os.chown(candidate, _OZON_UID, _OZON_GID, follow_symlinks=False)
 
 
 class Store:

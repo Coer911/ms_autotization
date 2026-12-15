@@ -5,7 +5,7 @@
 set -eu
 if [ "$(id -u)" -eq 0 ]; then
   mkdir -p /data
-  chown -R ozon:ozon /data
+  chown -R -h ozon:ozon /data
   if command -v setpriv >/dev/null 2>&1; then
     exec setpriv --reuid=10001 --regid=10001 --clear-groups -- "$@"
   fi

@@ -51,12 +51,20 @@ def test_own_db_files_chowns_when_root(tmp_path, monkeypatch):
     seen: list[tuple[object, int, int]] = []
 
     monkeypatch.setattr(store_mod.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(store_mod.os, "chown", lambda p, u, g: seen.append((p, u, g)))
+    outside = tmp_path / "outside"
+    outside.write_text("o", encoding="utf-8")
+    Path(f"{path}-shm").symlink_to(outside)
+    monkeypatch.setattr(
+        store_mod.os, "chown",
+        lambda p, u, g, follow_symlinks=True: seen.append((p, u, g, follow_symlinks)),
+    )
     store_mod.own_db_files(path)
     owned = {str(item[0]) for item in seen}
     assert str(path) in owned
     assert str(wal) in owned
-    assert all(item[1] == 10001 and item[2] == 10001 for item in seen)
+    assert str(path) + "-shm" not in owned
+    assert str(outside) not in owned
+    assert all(item[1:] == (10001, 10001, False) for item in seen)
 
 
 def test_defaults_block_writes(monkeypatch):
