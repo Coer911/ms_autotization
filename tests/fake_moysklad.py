@@ -22,6 +22,11 @@ STATES = {
 TEMPLATES = {
     "demand": ["ТОРГ-12", "Универсальный передаточный документ", "УПД"],
     "customerorder": ["Заказ покупателя", "Счет покупателю"],
+    "invoiceout": ["Счет покупателю с печатью и подписью", "Счет покупателю с QR"],
+}
+CUSTOM_TEMPLATES = {
+    "customerorder": ["СБОРОЧНЫЙ ЛИСТ"],
+    "invoiceout": ["Счет покупателю лого + печать", "Счет покупателю + фото товара"],
 }
 
 
@@ -51,9 +56,11 @@ class FakeMoySklad:
         self.calls: list[tuple[str, str]] = []
         self.violations: list[str] = []
         self.template_names = {kind: list(names) for kind, names in TEMPLATES.items()}
+        self.custom_template_names = {kind: list(names) for kind, names in CUSTOM_TEMPLATES.items()}
         # path → (HTTP, текст, код API или None). Любой метод на этом пути отвечает ошибкой.
         self.http_errors: dict[str, tuple[int, str, int | None]] = {}
         self.exports = 0
+        self.exported: list[str] = []
         self.throttle_next = 0
         self._clock = 0
         self.add_field("demand", "УПД отправлен", "string")
@@ -188,7 +195,8 @@ class FakeMoySklad:
                          "size": len(self.attributes.get(t, [])), "limit": 1000, "offset": 0}}})
         if m := re.fullmatch(r"entity/(\w+)/metadata/(embeddedtemplate|customtemplate)", path):
             t, kind = m.groups()
-            names = self.template_names.get(t, []) if kind == "embeddedtemplate" else []
+            names = (self.template_names if kind == "embeddedtemplate"
+                     else self.custom_template_names).get(t, [])
             return httpx.Response(200, json={"rows": [
                 {**meta(kind, f"tpl-{t}-{i}", f"{t}/metadata/{kind}"), "id": f"tpl-{t}-{i}", "name": n}
                 for i, n in enumerate(names)]})
@@ -265,9 +273,21 @@ class FakeMoySklad:
             return error(404, f"Объект с UUID {id_} не найден")
         if sub == "export":
             self.exports += 1
-            assert body["template"]["meta"]["type"] in ("embeddedtemplate", "customtemplate")
+            if "templates" in body:          # комплект: всегда PDF, без extension (_print.md)
+                assert "template" not in body and "extension" not in body
+                tpls = [x["template"] for x in body["templates"]]
+                assert all(1 <= x["count"] <= 10 for x in body["templates"])
+                ext = "pdf"
+            else:
+                tpls, ext = [body["template"]], body["extension"]
+                if f"/entity/{t}/metadata/" not in tpls[0]["meta"]["href"]:
+                    self.violations.append(f"чужой шаблон без комплекта: {tpls[0]['meta']['href']}")
+                    return error(400, "шаблон другой сущности — только в комплекте")
+            for tpl in tpls:
+                assert tpl["meta"]["type"] in ("embeddedtemplate", "customtemplate")
+                self.exported.append(tpl["meta"]["href"])
             return httpx.Response(303, headers={
-                "Location": f"{BASE}/download/{obj['name']}-{body['extension']}"})
+                "Location": f"{BASE}/download/{obj['name']}-{ext}"})
         if sub == "publication":
             pubs = self.publications.setdefault(id_, [])
             if method == "POST":
