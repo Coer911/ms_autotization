@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 BASE = "https://api.moysklad.ru/api/remap/1.2"
-TYPES = ("customerorder", "demand", "counterparty")
+TYPES = ("customerorder", "demand", "counterparty", "product")
 STATES = {
     "customerorder": ["Новый", "Подтверждён", "Собран", "Отгружен", "Отменён"],
     "demand": ["Новый", "Отгружен", "Доставлен", "ОТПРАВЛЕН", "ОТПРАВЛЕН В ЭДО"],
@@ -95,6 +95,13 @@ class FakeMoySklad:
             c["state"] = self.state("counterparty", state)
         self.db["counterparty"][id_] = c
         return c
+
+    def add_product(self, name: str, code: str = "", article: str = "") -> dict:
+        id_ = str(uuid.uuid4())
+        p = {**meta("product", id_), "id": id_, "name": name, "code": code, "article": article,
+             "updated": self.tick(), "attributes": []}
+        self.db["product"][id_] = p
+        return p
 
     def _document(self, type_: str, number: str, state: str, agent: dict | None, sum_kop: int,
                   organization: str, applicable: bool) -> dict:
@@ -220,6 +227,8 @@ class FakeMoySklad:
                 "Location": "https://files.moysklad.example/" + path.split("/", 1)[1]})
         if m := re.fullmatch(r"entity/(\w+)", path):
             if m.group(1) in self.db:
+                if method == "POST":
+                    return self.create(m.group(1), body)
                 return self.listing(m.group(1), q)
         if m := re.fullmatch(r"entity/(\w+)/([\w-]+)(?:/(export|publication))?", path):
             t, id_, sub = m.groups()
@@ -227,8 +236,22 @@ class FakeMoySklad:
                 return self.one(method, t, id_, sub, body)
         return error(404, f"нет такого ресурса {path}")
 
+    def create(self, t: str, body: dict) -> httpx.Response:
+        if not body.get("name"):
+            return error(412, "Не указано обязательное поле name", 3000)
+        id_ = str(uuid.uuid4())
+        obj = {**meta(t, id_), "id": id_, "attributes": [], **body, "updated": self.tick()}
+        self.db[t][id_] = obj
+        return httpx.Response(200, json=obj)
+
     def listing(self, t: str, q: dict) -> httpx.Response:
         rows = list(self.db[t].values())
+        if q.get("search"):
+            # контекстный поиск (_general.md): каждое слово — начало какого-то слова названия
+            want = q["search"].lower().split()
+            rows = [d for d in rows
+                    if all(any(w.startswith(x) for w in str(d.get("name", "")).lower().split())
+                           for x in want)]
         for cond in filter(None, q.get("filter", "").split(";")):
             if m := re.fullmatch(r"(\w+)(>=|<=|=|~)(.*)", cond):
                 key, op, val = m.groups()

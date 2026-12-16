@@ -99,6 +99,33 @@ async def test_dry_run_does_not_write_to_moysklad(fake, make_hub):
     assert hub.ctx.writes[0]["state"] == "Отгружен"
 
 
+async def test_dry_run_per_automation_in_config(fake, make_hub):
+    """dry_run у одной записи config.yaml: она только в журнал, соседняя пишет по-настоящему."""
+    hub = await make_hub({"sync_order_state": {"dry_run": True},
+                          "shipped": {"uses": "notify", "entity": "demand", "state": "Отгружен",
+                                      "telegram_chats": ["-1"]}})
+    assert not hub.settings.dry_run and not hub.ms.dry_run
+    o = fake.add_order("0007", state="Собран")
+    d = fake.add_demand("00307", order=o)
+    await webhook(hub, fake, "demand", d["id"], "r")
+    out = {x.automation: x for x in await hub.tick()}
+    assert "dry-run" in out["sync_order_state"].detail
+    assert fake.db["customerorder"][o["id"]]["state"]["name"] == "Собран"
+    assert [m for m, _ in fake.calls if m in ("POST", "PUT", "DELETE")] == []
+    assert hub.channels.messages and out["shipped"].status == "done"   # боевая — ушло
+    assert await hub.storage.run("sync_order_state", f"dry:{d['id']}:Отгружен") is not None
+
+
+def test_dry_run_flag_must_be_bool():
+    import pytest
+
+    from hub.automations import ConfigError, build
+    assert build({"sync_order_state": {"dry_run": True}})[0].dry_run is True
+    assert build({"sync_order_state": {}})[0].dry_run is False
+    with pytest.raises(ConfigError, match="dry_run"):
+        build({"sync_order_state": {"dry_run": "да"}})
+
+
 async def test_daily_digest_once_per_day(fake, make_hub):
     hub = await make_hub({"daily_digest": {"at": "18:00", "telegram_chats": ["-5"]}})
     fake.add_order("0005", state="Новый")
@@ -111,3 +138,47 @@ async def test_daily_digest_once_per_day(fake, make_hub):
     assert await hub.engine.scheduled(evening) == []
     text = hub.channels.messages[0]["text"]
     assert "Заказы: 2" in text and "Новый: 2 · 24 691,20 ₽" in text and "Отгрузки: 1" in text
+
+
+
+async def test_retry_after_dry_run_flag_change_is_skipped(fake, make_hub):
+    """Флаг dry_run сменили после сбоя: повтор не идёт ни под чужим ключом, ни в чужом режиме."""
+    from hub.storage import runs
+    hub = await make_hub({"shipped": {"uses": "notify", "entity": "demand", "state": "Отгружен",
+                                      "telegram_chats": ["-1"]}})
+    a = hub.engine.by_name["shipped"]
+    for dry_before, number in ((True, "00308"), (False, "00309")):
+        d = fake.add_demand(number)
+        key = ("dry:" if dry_before else "") + f"{d['id']}:Отгружен"
+        await hub.storage.try_start("shipped", key, entity="demand", entity_id=d["id"],
+                                    label=number, lease=60)
+        await hub.storage.fail("shipped", key, "сбой Telegram")
+        async with hub.storage._tx() as conn:
+            await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+        a.dry_run = not dry_before
+        assert await hub.tick() == []
+        run = await hub.storage.run("shipped", key)
+        assert run.status == "skipped" and "сменился" in run.result
+    assert hub.channels.messages == [] and hub.channels.sent == []
+
+
+async def test_dry_run_mode_skip_does_not_clobber_run_taken_by_other_worker(fake, make_hub):
+    from hub.storage import runs
+    hub = await make_hub({"shipped": {"uses": "notify", "entity": "demand", "state": "Отгружен",
+                                      "telegram_chats": ["-1"], "dry_run": True}})
+    d = fake.add_demand("00310")
+    key = f"{d['id']}:Отгружен"
+    await hub.storage.try_start("shipped", key, entity="demand", entity_id=d["id"],
+                                label="00310", lease=60)
+    await hub.storage.fail("shipped", key, "сбой Telegram")
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    stale = await hub.storage.due()
+    await hub.storage.finish("shipped", key, "done", "другой воркер успел")
+    hub.storage.due = lambda limit=20: _value(stale)
+    assert await hub.engine.retry_due() == []
+    assert (await hub.storage.run("shipped", key)).status == "done"
+
+
+async def _value(x):
+    return x

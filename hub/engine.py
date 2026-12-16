@@ -122,7 +122,9 @@ class Engine:
                 detail = f"повтор после {existing.next_at}"
             return Outcome(a.name, obj.label, "already", detail)
         self.ctx.event = event
-        return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
+        ctx = self.ctx.for_automation(a)
+        ctx.event = event
+        return await self._run(a, key, obj.label, lambda: a.run(obj, ctx))
 
     async def _run(self, a: Automation, key: str, label: str, work) -> Outcome:
         storage = self.ctx.storage
@@ -157,6 +159,15 @@ class Engine:
             a = self.by_name.get(run.automation)
             if not a:
                 continue
+            if run.key.startswith("dry:") != self.ctx.run_key(a, "").startswith("dry:"):
+                # режим сменили после сбоя: пробный ключ не шлёт по-настоящему, боевой — не «для вида»
+                started, _ = await self.ctx.storage.try_start(
+                    a.name, run.key, entity=run.entity, entity_id=run.entity_id,
+                    label=run.label or "", lease=self.lease)
+                if started:
+                    await self.ctx.storage.finish(run.automation, run.key, "skipped",
+                                                  "режим dry-run сменился после сбоя — не повторяю")
+                continue
             if a.scheduled:
                 slot = run.key.removeprefix("dry:").removeprefix("slot:")
                 started, _ = await self.ctx.storage.try_start(
@@ -164,7 +175,7 @@ class Engine:
                     lease=self.lease)
                 if started:
                     out.append(await self._run(a, run.key, run.label or slot,
-                                               lambda a=a, slot=slot: a.run_scheduled(self.ctx, slot)))
+                                               lambda a=a, slot=slot: a.run_scheduled(self.ctx.for_automation(a), slot)))
                 continue
             obj = await self.load(run.entity, run.entity_id)
             if obj is None:
@@ -190,5 +201,5 @@ class Engine:
                                                           lease=self.lease)
             if started:
                 out.append(await self._run(a, key, label,
-                                           lambda a=a, slot=slot: a.run_scheduled(self.ctx, slot)))
+                                           lambda a=a, slot=slot: a.run_scheduled(self.ctx.for_automation(a), slot)))
         return out

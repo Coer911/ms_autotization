@@ -120,3 +120,17 @@ def test_check_without_token_exits_nonzero(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert exit_code == 1, out
     assert "не задан MOYSKLAD_TOKEN" in out
+
+
+async def test_setup_and_webhooks_install_in_dry_run_write_nothing(fake, monkeypatch, capsys):
+    """Пишущие команды CLI при HUB_DRY_RUN=1: только лог, в МойСклад ничего не уходит."""
+    from hub import __main__ as cli
+    real = cli.MoySklad
+    monkeypatch.setattr(cli, "MoySklad", lambda *a, **kw: real(*a, transport=fake.transport(), **kw))
+    s = settings_for({"send_upd": {"mark_field": "Новая отметка"}})
+    assert await cli.cmd_setup(s) == 0
+    assert await cli.cmd_webhooks(s, "install") == 0
+    out = capsys.readouterr().out
+    assert "HUB_DRY_RUN" in out
+    assert [method for method, _ in fake.calls if method in WRITES] == []
+    assert not fake.webhooks and all(a["name"] != "Новая отметка" for a in fake.attributes["demand"])
