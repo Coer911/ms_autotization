@@ -39,8 +39,11 @@ class Engine:
         self.automations = automations
         self.by_name = {a.name: a for a in automations}
         self.worker = worker
+        sheet = next((a for a in automations if a.kind == "logistics_sheet"), None)
         for automation in automations:
             automation._storage = ctx.storage
+            if automation.kind == "logistics_publish":
+                automation.sheet = sheet
 
     @property
     def lease(self) -> int:
