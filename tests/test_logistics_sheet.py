@@ -1,7 +1,7 @@
 """Маршрутный лист: момент аудита, снимок XLSX, Диск без перезаписи."""
 import asyncio
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from zoneinfo import ZoneInfo
 
@@ -196,13 +196,16 @@ async def test_other_status_cancelled_and_first_sight_do_not_collect(fake, make_
     silent = _prepare(fake, number="1003", state=TARGET)
     fake.db["customerorder"][silent["id"]]["updated"] = MISLEADING_UPDATED
     await webhook(hub, fake, "customerorder", silent["id"], "silent", moment=None)
-    assert await hub.tick() == []
+    waited = await hub.tick()
+    assert waited[0].status == "done" and waited[0].detail.startswith("WAIT")
+    assert "16.11.2026" not in waited[0].detail
     assert await hub.storage.get(f"ls:order:{silent['id']}") is None
     polled = _prepare(fake, number="1004", state=TARGET)
     fake.db["customerorder"][polled["id"]]["updated"] = MISLEADING_UPDATED
     await hub.storage.enqueue(
         Event("customerorder", polled["id"], "POLL", source="poll"), "poll-first")
-    assert await hub.tick() == []
+    waited = await hub.tick()
+    assert waited[0].detail.startswith("WAIT")
     assert await hub.storage.get(f"ls:order:{polled['id']}") is None
     assert hub.channels.disk.uploads == 0
 
@@ -227,14 +230,16 @@ async def test_later_moment_collects_after_undated_snapshot(fake, make_hub):
 
     silent = bare("2001")
     await webhook(hub, fake, "customerorder", silent["id"], "silent", moment=None)
-    assert await hub.tick() == []
+    waited = await hub.tick()
+    assert waited[0].detail.startswith("WAIT")
     assert await hub.storage.get(f"ls:order:{silent['id']}") is None
     await collect(silent, "silent-go")
 
     polled = bare("2002")
     await hub.storage.enqueue(
         Event("customerorder", polled["id"], "POLL", source="poll"), "poll-bare")
-    assert await hub.tick() == []
+    waited = await hub.tick()
+    assert waited[0].detail.startswith("WAIT")
     await collect(polled, "poll-go")
 
     mixed = bare("2003")
@@ -244,7 +249,9 @@ async def test_later_moment_collects_after_undated_snapshot(fake, make_hub):
     await hub.storage.enqueue(
         Event("customerorder", mixed["id"], "UPDATE", moment="2026-11-15 12:00:00",
               source="webhook"), "mix-b")
-    assert await hub.tick() == []
+    waited = await hub.tick()
+    assert waited[0].detail.startswith("WAIT")
+    assert "16.11.2026" not in waited[0].detail
     assert await hub.storage.get(f"ls:order:{mixed['id']}") is None
     await collect(mixed, "mix-go")
 
@@ -255,6 +262,59 @@ async def test_later_moment_collects_after_undated_snapshot(fake, make_hub):
     assert saved["route_date"] == ROUTE.isoformat()
     assert saved["transition_at"] == TRANSITION
     assert hub.channels.disk.uploads == 0
+
+
+async def test_poll_already_in_status_uses_audit_not_updated(fake, make_hub):
+    """Опрос впервые видит заказ уже в сборке: дата из аудита, не из updated."""
+    hub = await make_hub(_params())
+    order = _prepare(fake, state=TARGET)
+    fake.db["customerorder"][order["id"]]["updated"] = MISLEADING_UPDATED
+    fake.audit[order["id"]] = [{
+        "moment": TRANSITION, "eventType": "update",
+        "diff": {"state": {"oldValue": {"name": "Новый"}, "newValue": {"name": TARGET}}},
+    }]
+    await hub.storage.enqueue(
+        Event("customerorder", order["id"], "POLL", source="poll"), "poll-audit")
+    out = await hub.tick()
+    assert out[0].status == "done" and out[0].detail.startswith("COLLECT")
+    assert ROUTE_TEXT in out[0].detail and "16.11.2026" not in out[0].detail
+    saved = json.loads(await hub.storage.get(f"ls:order:{order['id']}"))
+    assert saved["route_date"] == ROUTE.isoformat()
+    assert saved["transition_at"] == TRANSITION
+
+
+async def test_morning_publish_collects_order_the_poll_skipped(fake, make_hub):
+    """Вебхук потерялся, опрос дату не записал. В 07:00 заказ всё равно в файле."""
+    hub = await make_hub(_params())
+    order = _prepare(fake, state=TARGET)
+    order["updated"] = (datetime.now(MSK) - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S.000")
+    fake.audit[order["id"]] = [{
+        "moment": TRANSITION, "eventType": "update",
+        "diff": {"state": {"newValue": {"name": TARGET}}},
+    }]
+    out = await _publish(hub)
+    assert out[0].status == "done" and file_name(ROUTE) in out[0].detail
+    saved = json.loads(await hub.storage.get(f"ls:order:{order['id']}"))
+    assert saved["route_date"] == ROUTE.isoformat()
+    assert saved["transition_at"] == TRANSITION
+    assert "16.11.2026" not in out[0].detail
+    book = load_workbook(BytesIO(_published(hub)))
+    ids = [row[0] for row in book["_hub"].iter_rows(min_row=2, values_only=True)]
+    assert ids == [order["id"]]
+    assert book["МЛ"]["A2"].value == datetime(2026, 11, 13)
+
+
+async def test_morning_publish_does_not_pull_old_orders(fake, make_hub):
+    hub = await make_hub(_params())
+    order = _prepare(fake, state=TARGET)
+    order["updated"] = "2026-10-01 10:00:00.000"
+    fake.audit[order["id"]] = [{
+        "moment": TRANSITION, "eventType": "update",
+        "diff": {"state": {"newValue": {"name": TARGET}}},
+    }]
+    out = await _publish(hub)
+    assert out[0].detail.startswith("нет заказов")
+    assert await hub.storage.get(f"ls:order:{order['id']}") is None
 
 
 async def test_audit_moment_not_order_updated(fake, make_hub):

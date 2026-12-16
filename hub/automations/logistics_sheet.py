@@ -2,11 +2,12 @@
 
 Вебхук только проверяет переход и пишет заказ в базу хаба. В Диск на этом шаге
 ничего не уходит. Переход — смена статуса на целевой, создание сразу в нём или
-первый снимок уже в нём, если у события есть момент аудита.
-Снимок без момента дату не ставит, но и не блокирует поздний вебхук с моментом.
-Дата маршрута — следующий пн–пт по Москве от auditContext.moment.
-customerorder.updated датой перехода не считается. Нет момента — ручная проверка,
-дату не угадываем. Отмена до публикации убирает заказ из сбора; после — оповещение.
+первый снимок уже в нём.
+Снимок без момента не блокирует поздний вебхук: дату из customerorder.updated
+не берём. Если аудит уже знает переход — дата ставится сразу. Если аудита ещё нет,
+заказ не помечается ручной проверкой и ждёт вебхук; утренняя публикация сверяет
+такие заказы ещё раз и только тогда зовёт человека. Отмена до публикации убирает
+заказ из сбора; после — оповещение.
 
 В `at` (по умолчанию 07:00) планировщик собирает заказы этой даты в новый XLSX
 «ДД.ММ.ГГГГ.xlsx» (вкладка МЛ, формат логиста) и загружает его в папку. Адрес, телефон,
@@ -25,7 +26,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from ..channels.yandex_disk import DiskError
-from ..entities import Entity
+from ..entities import Entity, from_api
 from ..events import Event
 from ..moysklad import entity_id
 from . import Automation, ConfigError, Context, Skip, register
@@ -266,24 +267,67 @@ class LogisticsSheet(Automation):
     async def wants(self, obj: Entity, event: Event) -> bool:
         if event.action == "DELETE":
             return False
-        if event.action == "CREATE":
-            # заказ создали сразу в целевом статусе (статус выбран до первого сохранения)
-            return not self._cancelled(obj) and self._target(obj)
-        if event.is_new or event.previous_state is None:
-            # Первый снимок не CREATE: как создание сразу в статусе, но только с моментом
-            # аудита. Опрос и вебхук без moment дату не получают и updated не подставляем.
-            if not str(event.moment or "").strip():
-                return False
+        if event.action == "CREATE" or event.is_new or event.previous_state is None:
+            # Первый снимок уже в статусе тоже берём. Момента может не быть:
+            # run() спросит аудит и не подставит customerorder.updated.
             return not self._cancelled(obj) and self._target(obj)
         if _norm(event.previous_state) == _norm(obj.state):
-            # advance уже записал целевой статус, даже если тот заход был без момента.
-            # Поздний вебхук с одним moment датирует заказ, пока дату ещё не ставили.
-            if not str(event.moment or "").strip() or self._cancelled(obj) or not self._target(obj):
+            # Снимок уже совпадает. Пока даты нет — опрос после пропуска и вебхук
+            # с одним моментом ещё могут её поставить. Дата есть — не пересчитываем.
+            if self._cancelled(obj) or not self._target(obj):
                 return False
             return not await self._already_dated(obj.id)
         if self._cancelled(obj):
             return True                      # убрать из сбора, если он там есть
         return self._target(obj)
+
+    @staticmethod
+    def _waiting_for_moment(event: Event | None) -> bool:
+        """Первый снимок без аудита не закрываем: следом часто приходит вебхук с моментом."""
+        if event is None or event.action == "CREATE":
+            return False
+        return bool(event.is_new or event.previous_state is None)
+
+    async def reconcile(self, ctx: Context) -> int:
+        """Заказы уже в статусе сборки, которых нет в листе.
+
+        Страховочный опрос видит заказ впервые без момента и дату не пишет.
+        Если вебхук после этого потерялся, утренний файл вышел бы без заказа.
+        Берём обновления за трое суток и ставим дату из аудита, не из updated.
+        """
+        since = (datetime.now(MSK) - timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
+        checked = 0
+        previous = getattr(ctx, "event", None)
+        try:
+            async for row in ctx.ms.list(
+                    "customerorder", filter=f"updated>={since}", expand="agent,state",
+                    order="updated,asc", limit=100):
+                obj = from_api("customerorder", row)
+                if self._cancelled(obj) or not self._target(obj):
+                    continue
+                record = _pointer(await ctx.storage.get(_order_key(obj.id)))
+                if record and record.get("status") == "manual":
+                    continue
+                if (record and record.get("route_date")
+                        and record.get("status") in ("collected", "published")):
+                    continue
+                event = Event(entity="customerorder", entity_id=obj.id, action="UPDATE",
+                              source="reconcile")
+                event.previous_state = obj.state
+                event.is_new = False
+                ctx.event = event
+                checked += 1
+                try:
+                    await self.run(obj, ctx)
+                except Skip:
+                    continue
+                except Exception:
+                    log.warning("сверка заказа %s не удалась", obj.name, exc_info=True)
+        finally:
+            ctx.event = previous
+        if checked:
+            log.info("сверка маршрута: заказов без листа %s", checked)
+        return checked
 
     async def _already_dated(self, order_id: str) -> bool:
         """Дата маршрута уже выбрана. Повтор того же статуса её не пересчитывает."""
@@ -312,6 +356,11 @@ class LogisticsSheet(Automation):
         if record is None:
             moment = seen_moment or await self._audit_moment(obj, ctx)
             parsed = _parsed_moment(moment)
+            if parsed is None and self._waiting_for_moment(event):
+                # Аудита ещё нет, а вебхук с моментом часто приходит следом.
+                # Ручная проверка здесь закроет заказ до этого вебхука.
+                log.info("жду момент перехода %s %s", obj.name, obj.id)
+                return f"WAIT {obj.name} ({obj.id})"
             if parsed is None:
                 text = (f"MANUAL_REVIEW: нет времени перехода, заказ {obj.name} ({obj.id}). "
                         "Дату не назначаю.")
@@ -500,6 +549,9 @@ class LogisticsPublish(Automation):
         if ctx.settings.dry_run:
             await ctx.channels.route_note("WOULD_PUBLISH", day=slot, file=name)
             return f"WOULD_PUBLISH {name}"
+        sheet = getattr(self, "sheet", None)
+        if sheet is not None:
+            await sheet.reconcile(ctx)
         doc = _load_day(await ctx.storage.json_update(_day_key(day), _freeze))
         if doc["status"] == "published" and doc.get("file"):
             return f"уже опубликован {name}"
