@@ -20,7 +20,7 @@ def ready_body(settings: Settings) -> dict:
         "dry_run": settings.dry_run,
         "fbs_enabled": settings.fbs_enabled,
         "fbo_enabled": settings.fbo_enabled,
-        "external_writes": "blocked",
+        "external_writes": "pilot" if settings.external_writes_allowed else "blocked",
         "catalog_import": "off",
         "database": "not_opened",
         "observer": "fbs-5m" if settings.fbs_enabled else "off",

@@ -55,6 +55,8 @@ class FakeMoySklad:
         self.http_errors: dict[str, tuple[int, str, int | None]] = {}
         self.exports = 0
         self.throttle_next = 0
+        self.fail_posts: dict[str, int] = {}
+        self.free_stock: dict[tuple[str, str], float] = {}
         self._clock = 0
         self.add_field("demand", "УПД отправлен", "string")
 
@@ -206,6 +208,13 @@ class FakeMoySklad:
         if m := re.fullmatch(r"entity/\w+/([\w-]+)/audit", path):
             rows = list(self.audit.get(m.group(1), []))
             return httpx.Response(200, json={"meta": {"size": len(rows)}, "rows": rows})
+        if path == "report/stock/bystore/current":
+            stock_type = q.get("stockType", "freeStock")
+            rows = [
+                {"assortmentId": assortment, "storeId": store, stock_type: qty}
+                for (assortment, store), qty in self.free_stock.items()
+            ]
+            return httpx.Response(200, json=rows)
         if path == "entity/webhook":
             if method == "POST":
                 hook = {"id": str(uuid.uuid4()), "enabled": True, **body}
@@ -219,6 +228,8 @@ class FakeMoySklad:
             return httpx.Response(302, headers={
                 "Location": "https://files.moysklad.example/" + path.split("/", 1)[1]})
         if m := re.fullmatch(r"entity/(\w+)", path):
+            if method == "POST" and m.group(1) in self.db:
+                return self.create_doc(m.group(1), body or {})
             if m.group(1) in self.db:
                 return self.listing(m.group(1), q)
         if m := re.fullmatch(r"entity/(\w+)/([\w-]+)(?:/(export|publication))?", path):
@@ -226,6 +237,37 @@ class FakeMoySklad:
             if t in self.db:
                 return self.one(method, t, id_, sub, body)
         return error(404, f"нет такого ресурса {path}")
+
+    def create_doc(self, type_: str, body: dict) -> httpx.Response:
+        if self.fail_posts.get(type_, 0) > 0:
+            self.fail_posts[type_] -= 1
+            return error(500, "обрыв соединения")
+        id_ = str(uuid.uuid4())
+        doc = {
+            **meta(type_, id_),
+            "id": id_,
+            "name": body.get("name", ""),
+            "externalCode": body.get("externalCode", ""),
+            "applicable": body.get("applicable", True),
+            "positions": body.get("positions") or [],
+            "organization": body.get("organization"),
+            "agent": body.get("agent"),
+            "store": body.get("store"),
+            "project": body.get("project"),
+            "contract": body.get("contract"),
+            "salesChannel": body.get("salesChannel"),
+            "customerOrder": body.get("customerOrder"),
+            "updated": self.tick(),
+            "attributes": [],
+        }
+        if "state" in body:
+            href = body["state"]["meta"]["href"]
+            st = next((s for s in self.states.get(type_, []) if s["meta"]["href"] == href), None)
+            if st is None:
+                return error(412, "неизвестный статус")
+            doc["state"] = {"meta": st["meta"], "name": st["name"]}
+        self.db[type_][id_] = doc
+        return httpx.Response(200, json=doc)
 
     def listing(self, t: str, q: dict) -> httpx.Response:
         rows = list(self.db[t].values())
@@ -276,6 +318,10 @@ class FakeMoySklad:
                 return httpx.Response(200, json=pub)
             return httpx.Response(200, json={"rows": pubs})
         if method == "PUT":
+            if body and "positions" in body:
+                obj["positions"] = body["positions"]
+            if body and "applicable" in body:
+                obj["applicable"] = body["applicable"]
             if "state" in body:
                 href = body["state"]["meta"]["href"]
                 st = next((s for s in self.states[t] if s["meta"]["href"] == href), None)

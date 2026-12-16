@@ -81,6 +81,9 @@ def test_dry_run_off_still_blocks_external_writes(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("OZON_DRY_RUN", "0")
     assert load_settings().external_writes_allowed is False
+    monkeypatch.setenv("OZON_PILOT_WRITE", "1")
+    monkeypatch.setenv("OZON_PILOT_ACCOUNT", "CCR")
+    assert load_settings().external_writes_allowed is False
 
 
 def test_account_secret_required(monkeypatch):

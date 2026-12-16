@@ -34,6 +34,11 @@ def main(argv: list[str] | None = None) -> int:
         help="план будущей записи в МойСклад по снимку; POST не вызывается",
     )
     plan_parser.add_argument("--account", default="")
+    apply_parser = sub.add_parser(
+        "fbs-apply",
+        help="провести пилотное отправление в МойСклад; без пилота POST не вызывается",
+    )
+    apply_parser.add_argument("--account", default="")
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
@@ -87,6 +92,11 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.fbs_plan import run_plan
 
         print(run_plan(settings, account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-apply":
+        from ozon_connect.fbs_apply import run_apply
+
+        print(run_apply(settings, account=args.account or None), end="")
         return 0
     if args.cmd == "fbs-compare":
         from ozon_connect.report import load_compare_file, run_compare

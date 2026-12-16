@@ -15,7 +15,12 @@ python -m ozon_connect fbs-poll --account CCR --days 7
 python -m ozon_connect fbs-reconcile
 python -m ozon_connect fbs-report --account CCR
 python -m ozon_connect fbs-plan --account CCR
+python -m ozon_connect fbs-apply --account CCR
 ```
+
+`fbs-apply` проводит отправление так же, как TopSeller: заказ «НОВЫЙ ОЗОН / ФБС /» с резервом, отгрузка с тем же номером позже, статус заказа только после отгрузки. Чужой документ с этим номером не меняется. Обрыв после создания заказа пишется в `fbs_apply`, повтор не создаёт второй заказ. При нехватке остатка заказ остаётся без резерва и без отгрузки, в `fbs_alerts` пишется `STOCK`.
+
+Пока `OZON_DRY_RUN=1`, команда не вызывает POST и PUT. Пилот одного номера: `OZON_DRY_RUN=0`, `OZON_PILOT_WRITE=1`, `OZON_PILOT_ACCOUNT` и `OZON_PILOT_POSTING`. Договор и канал продаж: `OZON_ACCOUNT_<ID>_CONTRACT`, `OZON_ACCOUNT_<ID>_SALES_CHANNEL`. Уведомление: `OZON_ALERT_TELEGRAM_TOKEN` и `OZON_ALERT_TELEGRAM_CHAT`, оба пустые по умолчанию.
 
 `fbs-plan` не ходит в сеть и не пишет в МойСклад. Показывает, каким отправлениям хватает маршрута, UUID справочника и `matched`-связей по строкам.
 
