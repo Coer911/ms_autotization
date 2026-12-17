@@ -314,7 +314,7 @@ class LogisticsSheet(Automation):
         previous = getattr(ctx, "event", None)
         try:
             async for row in ctx.ms.list(
-                    "customerorder", filter=f"updated>={since}", expand="agent,state",
+                    "customerorder", filter=f"updated>={since}", expand="agent,state,project",
                     order="updated,asc", limit=100):
                 obj = from_api("customerorder", row)
                 if self._excluded(obj) or self._cancelled(obj) or not self._target(obj):

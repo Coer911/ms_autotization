@@ -198,6 +198,7 @@ def _widen_directory(conn: sqlite3.Connection) -> None:
         return
     conn.executescript(
         """
+        DROP TABLE IF EXISTS ms_directory_new;
         CREATE TABLE ms_directory_new (
             account_id TEXT NOT NULL COLLATE BINARY,
             role TEXT NOT NULL,
@@ -666,16 +667,17 @@ class Store:
         self.conn.commit()
 
     def add_alert(self, account_id: str, posting_number: str, code: str, message: str, now: str) -> int | None:
-        """None, если этот код по отправлению уже записан: опрос каждые 5 минут не спамит."""
+        """None, если этот код по отправлению уже доставлен. Неотправленный — тот же id для повтора."""
         seen = self.conn.execute(
             """
-            SELECT 1 FROM fbs_alerts
+            SELECT id, sent FROM fbs_alerts
             WHERE account_id = ? AND posting_number = ? AND code = ?
+            ORDER BY id LIMIT 1
             """,
             (account_id, posting_number, code),
         ).fetchone()
         if seen is not None:
-            return None
+            return None if seen["sent"] else seen["id"]
         cursor = self.conn.execute(
             """
             INSERT INTO fbs_alerts (account_id, posting_number, code, message, created_at, sent)

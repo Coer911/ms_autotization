@@ -716,6 +716,28 @@ def test_ozon_project_is_not_a_route_sheet_order():
     assert asyncio.run(sheet.wants(order, event)) is False
 
 
+def test_reconcile_skips_ozon_project():
+    from types import SimpleNamespace
+
+    asked = []
+
+    async def listing(type_, **params):
+        asked.append(params.get("expand", ""))
+        project = {"meta": {"type": "project"}}
+        if "project" in params.get("expand", "").split(","):
+            project["name"] = "OZON FBS RUBY"
+        yield {"id": "1", "name": "100-1-1", "state": {"name": TARGET}, "project": project}
+
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError("заказ Ozon попал в сверку листа")
+
+    sheet = LogisticsSheet("logistics_sheet", {})
+    sheet.run = must_not_run
+    ctx = SimpleNamespace(ms=SimpleNamespace(list=listing), storage=None, event=None)
+    assert asyncio.run(sheet.reconcile(ctx)) == 0
+    assert asked == ["agent,state,project"]
+
+
 def test_base_match_rules():
     from hub.automations.route_base import BaseRow, match, window
     base = [BaseRow('ООО "22"', "Бородинская 2/86", None, "с 14", None, None),

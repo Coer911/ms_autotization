@@ -52,6 +52,10 @@ class Duplicate(Exception):
     pass
 
 
+class LeaseLost(Exception):
+    """Аренда истекла и перешла другому исполнителю: дальше не пишем."""
+
+
 def our_code(account_id: str, posting_number: str) -> str:
     return f"{OURS}-{account_id}-{posting_number}"
 
@@ -205,8 +209,9 @@ def _short(need: dict[str, int], free: dict[str, float], mine: dict[str, float] 
 
 
 class _Run:
-    def __init__(self, store, settings, account, posting, ms, now, writes, alert):
+    def __init__(self, store, settings, account, posting, ms, now, writes, alert, owner):
         self.store = store
+        self.owner = owner
         self.settings = settings
         self.account = account
         self.posting = posting
@@ -234,7 +239,17 @@ class _Run:
         rows = await _rows(self.ms, f"entity/{entity}", filter=f"name={self.number}")
         return [row for row in rows if row.get("externalCode") != self.code]
 
+    def renew(self) -> None:
+        now = datetime.now(UTC)
+        if not self.store.take_lease(self.account_id, self.number, self.owner, _stamp(now), _stamp(now + LEASE)):
+            raise LeaseLost()
+
+    async def put(self, path: str, body: dict) -> dict:
+        self.renew()
+        return await self.ms.put(path, body)
+
     async def create(self, entity: str, body: dict, **ids) -> dict:
+        self.renew()
         self.store.save_apply(self.account_id, self.number, f"{entity}_pending", "post", self.now, **ids)
         try:
             return await self.ms.post(f"entity/{entity}", body, retry=False)
@@ -268,9 +283,11 @@ async def apply_posting(
     account_id = posting["account_id"]
     if not store.take_lease(account_id, number, owner, now, _stamp(moment + LEASE)):
         return {"posting_number": number, "phase": "busy", "detail": "lease"}
-    run = _Run(store, settings, account, posting, ms, now, writes, alert)
+    run = _Run(store, settings, account, posting, ms, now, writes, alert, owner)
     try:
         return await _apply(run, moment)
+    except LeaseLost:
+        return {"posting_number": number, "phase": "busy", "detail": "lease_lost"}
     except Uncertain as error:
         await run.warn("UNCERTAIN", f"{account_id} {number}: {error} не подтверждён, повтор после поиска")
         return await run.finish("uncertain", str(error))
@@ -301,6 +318,8 @@ def _fresh(run: _Run, moment: datetime, lines: list[dict]) -> str:
 
 async def _apply(run: _Run, moment: datetime) -> dict:
     store, number, account_id = run.store, run.number, run.account_id
+    if (run.posting.get("outcome") or "") == "loss":
+        return await _loss_mark(run)
     route = resolve_route(run.account.route, run.posting.get("warehouse_id") or "")
     directory = {(row["role"], row["name"]): dict(row) for row in store.directory(account_id)}
     lines, blockers = _lines(store, account_id, run.posting["event_key"], store.load_mappings(account_id))
@@ -361,9 +380,6 @@ async def _apply(run: _Run, moment: datetime) -> dict:
     if outcome == "returned_to_warehouse":
         await run.warn("RETURN", f"{account_id} {number}: возврат на склад Ozon, документ возврата не создаю")
         return await run.finish("hold", "return", ms_order_id=order_id, ms_demand_id=demand_id)
-    if outcome == "loss":
-        return await _loss(run, order, demand_id)
-
     if outcome == "cancelled":
         if demand is not None:
             await run.warn("CANCEL_AFTER_SHIP", f"{account_id} {number}: отмена после отгрузки, списание не трогаю")
@@ -410,6 +426,17 @@ async def _apply(run: _Run, moment: datetime) -> dict:
             return await run.finish("hold", "stock_short", ms_order_id=order_id)
         positions = await _positions_of(run.ms, "customerorder", order_id)
 
+    reserved = held_by_id(positions, "reserve")
+    if demand is None and any(reserved.get(ident, 0) < qty for ident, qty in need.items()):
+        short = _short(need, await free_stock(run.ms, refs["store"], list(need)), reserved)
+        if short:
+            await run.warn("STOCK", f"{account_id} {number}: резерв неполный, свободного остатка мало")
+            return await run.finish("hold", "stock_short", ms_order_id=order_id)
+        if not run.writes:
+            return await run.finish("blocked", "reserve", ms_order_id=order_id)
+        await _put_positions(run, order_id, lines, reserve=True, state_id="")
+        positions = await _positions_of(run.ms, "customerorder", order_id)
+
     if not demand_due(status, outcome):
         return await run.finish("done", "order_only", ms_order_id=order_id)
 
@@ -444,7 +471,7 @@ async def _apply(run: _Run, moment: datetime) -> dict:
     if _state_name(order) != state_name:
         if not run.writes:
             return await run.finish("blocked", "set_state", ms_order_id=order_id, ms_demand_id=demand_id)
-        await run.ms.put(f"entity/customerorder/{order_id}", {"state": _state_ref(state_id)})
+        await run.put(f"entity/customerorder/{order_id}", {"state": _state_ref(state_id)})
     return await run.finish("done", state_name, ms_order_id=order_id, ms_demand_id=demand_id)
 
 
@@ -486,7 +513,20 @@ async def _put_positions(run: _Run, order_id: str, lines: list[dict], *, reserve
     body: dict = {"positions": _positions(lines, reserve=reserve)}
     if state_id:
         body["state"] = _state_ref(state_id)
-    await run.ms.put(f"entity/customerorder/{order_id}", body)
+    await run.put(f"entity/customerorder/{order_id}", body)
+
+
+async def _loss_mark(run: _Run) -> dict:
+    """Отметку ставит сотрудник командой fbs-loss. Строк и маршрута в ней нет."""
+    if run.ms is None:
+        return await run.finish("blocked", "no_client")
+    ours = await run.ours("customerorder")
+    if len(ours) > 1:
+        raise Duplicate("customerorder")
+    demands = await run.ours("demand")
+    demand_id = demands[0]["id"] if demands else ""
+    order = await run.ms.get(f"entity/customerorder/{ours[0]['id']}") if ours else None
+    return await _loss(run, order, demand_id)
 
 
 async def _loss(run: _Run, order: dict | None, demand_id: str) -> dict:
@@ -503,7 +543,7 @@ async def _loss(run: _Run, order: dict | None, demand_id: str) -> dict:
         return await run.finish("hold", "loss_comment_too_long", ms_order_id=order["id"])
     if not run.writes:
         return await run.finish("blocked", "loss_comment", ms_order_id=order["id"], ms_demand_id=demand_id)
-    await run.ms.put(f"entity/customerorder/{order['id']}", {"description": text})
+    await run.put(f"entity/customerorder/{order['id']}", {"description": text})
     await run.warn("LOSS", comment)
     return await run.finish("done", "loss_commented", ms_order_id=order["id"], ms_demand_id=demand_id)
 
@@ -579,6 +619,22 @@ async def _run(settings, accounts) -> str:
     finally:
         if ms is not None:
             await ms.close()
+        store.close()
+
+
+def mark_loss(settings, account: str, posting_number: str) -> str:
+    """Только своя SQLite. Комментарий в заказ допишет fbs-apply под пилотом."""
+    from ozon_connect.fbs_events import loss_row
+
+    chosen = _chosen(settings, account)[0]
+    number = posting_number.strip()
+    store = Store(settings.database_path)
+    try:
+        if store.posting(chosen.id, number) is None:
+            raise OzonError(f"отправления {number} нет в базе кабинета {chosen.id}", "NO_POSTING")
+        row = loss_row(chosen.id, number, _stamp(datetime.now(UTC)), chosen.route)
+        return f"{chosen.id} {number}: потеря {store.record_fbs(row)}\n"
+    finally:
         store.close()
 
 

@@ -40,6 +40,12 @@ def main(argv: list[str] | None = None) -> int:
         help="провести пилотное отправление в МойСклад; без пилота POST не вызывается",
     )
     apply_parser.add_argument("--account", default="")
+    loss_parser = sub.add_parser(
+        "fbs-loss",
+        help="сотрудник подтверждает потерю отправления; МойСклад правит fbs-apply",
+    )
+    loss_parser.add_argument("--account", required=True)
+    loss_parser.add_argument("--posting", required=True)
     audit_parser = sub.add_parser(
         "fbs-ms-audit",
         help="только GET: форматы ответов МойСклад и момент отгрузки TopSeller",
@@ -106,6 +112,11 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.fbs_apply import run_apply
 
         print(run_apply(settings, account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-loss":
+        from ozon_connect.fbs_apply import mark_loss
+
+        print(mark_loss(settings, args.account, args.posting), end="")
         return 0
     if args.cmd == "fbs-ms-audit":
         from ozon_connect.fbs_apply import run_ms_audit

@@ -11,7 +11,7 @@ import httpx
 
 from hub.moysklad.client import MoySklad
 from ozon_connect.alerts import RedactSecrets, install_redaction, send_alert
-from ozon_connect.fbs_apply import apply_posting, need_by_id
+from ozon_connect.fbs_apply import apply_posting, mark_loss, need_by_id
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_policy import CANCEL_STATE, DELIVERED_STATE, DELIVERING_STATE, NEW_STATE
 from ozon_connect.mapping import Link
@@ -417,10 +417,9 @@ def test_loss_comment_keeps_staff_text_and_is_not_repeated(tmp_path):
         _run(store, settings, fake)
         order = _only(fake, "customerorder")
         order["description"] = "Звонить до 17:00"
-        store.conn.execute("UPDATE fbs_postings SET outcome = 'loss' WHERE posting_number = '100-1-1'")
-        store.conn.commit()
-        first = _run(store, settings, fake)
-        second = _run(store, settings, fake)
+        assert mark_loss(settings, "CCR", "100-1-1").endswith("потеря inserted\n")
+        first = _run(store, settings, fake, now="2026-12-17T12:00:00Z")
+        second = _run(store, settings, fake, now="2026-12-17T12:00:00Z")
     finally:
         store.close()
     text = order["description"]
@@ -532,3 +531,106 @@ def test_logs_and_tracebacks_are_redacted():
     assert "RuntimeError" in text
     install_redaction(())
     assert logging.getLogger("httpx").level == logging.WARNING
+
+
+def test_reserve_is_restored_when_stock_returns(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    fake.free_stock[(PRODUCT, STORE_ID)] = 0
+    try:
+        first = _run(store, settings, fake)
+        again = _run(store, settings, fake)
+        fake.free_stock[(PRODUCT, STORE_ID)] = 5
+        restored = _run(store, settings, fake)
+    finally:
+        store.close()
+    order = _only(fake, "customerorder")
+    assert first["detail"] == again["detail"] == "stock_short"
+    assert restored["detail"] == "order_only"
+    assert fake.position_rows(order["id"])[0]["reserve"] == 2
+
+
+def test_lost_lease_stops_before_write(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+
+    def steal(*args, **kwargs):
+        return False
+
+    try:
+        real = store.take_lease
+        calls = []
+
+        def take(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs) if len(calls) == 1 else steal()
+
+        store.take_lease = take
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result == {"posting_number": "100-1-1", "phase": "busy", "detail": "lease_lost"}
+    assert _posts(fake, "customerorder") == 0
+
+
+def test_unsent_alert_is_retried(tmp_path, monkeypatch):
+    _clear(monkeypatch)
+    answers = [500, 200, 200]
+    sent = []
+
+    class Dummy:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def post(self, url, json):
+            sent.append(json["text"])
+            return httpx.Response(answers.pop(0), json={})
+
+    monkeypatch.setattr(httpx, "AsyncClient", Dummy)
+    monkeypatch.setenv("OZON_ALERT_TELEGRAM_TOKEN", "tg-secret-token")
+    monkeypatch.setenv("OZON_ALERT_TELEGRAM_CHAT", "1")
+    settings = load_settings()
+    store = Store(tmp_path / "ozon.sqlite3")
+    try:
+        for _ in range(3):
+            asyncio.run(send_alert(store, settings, "CCR", "1", "STOCK", "мало", NOW))
+        rows = list(store.conn.execute("SELECT sent FROM fbs_alerts"))
+    finally:
+        store.close()
+    assert len(sent) == 2
+    assert [row["sent"] for row in rows] == [1]
+
+
+def test_interrupted_directory_migration_reopens(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "ozon.sqlite3"
+    Store(path).close()
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        DROP TABLE ms_directory;
+        CREATE TABLE ms_directory (
+            account_id TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL,
+            uuid TEXT NOT NULL, status TEXT NOT NULL, checked_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, role, name),
+            CHECK (role IN ('organization', 'project', 'store', 'customerorder_state'))
+        );
+        CREATE TABLE ms_directory_new (x TEXT);
+        """
+    )
+    conn.close()
+    store = Store(path)
+    try:
+        sql = store.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'ms_directory'"
+        ).fetchone()[0]
+    finally:
+        store.close()
+    assert "counterparty" in sql
