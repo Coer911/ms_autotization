@@ -659,11 +659,15 @@ def test_loss_with_topseller_document_releases_our_reserve(tmp_path):
     try:
         _run(store, settings, fake)
         mark_loss(settings, "CCR", "100-1-1")
+        store.conn.execute("DELETE FROM mappings")
+        store.conn.commit()
         fake.add_order("100-1-1")
         result = _run(store, settings, fake)
     finally:
         store.close()
     ours = next(doc for doc in fake.db["customerorder"].values() if doc["externalCode"] == CODE)
+    row = fake.position_rows(ours["id"])[0]
     assert result["detail"] == "topseller_exists"
-    assert fake.position_rows(ours["id"])[0]["reserve"] == 0
+    assert (row["reserve"], row["quantity"], row["price"]) == (0, 2, 10050)
+    assert not any(method == "PUT" and path == f"entity/customerorder/{ours['id']}" for method, path in fake.calls)
     assert "товар потерян" not in (ours.get("description") or "")

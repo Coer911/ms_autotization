@@ -236,6 +236,13 @@ class FakeMoySklad:
                 return self.create_doc(m.group(1), body or {})
             if m.group(1) in self.db:
                 return self.listing(m.group(1), q)
+        if m := re.fullmatch(r"entity/(customerorder|demand)/([\w-]+)/positions/([\w-]+)", path):
+            row = next((r for r in self.positions.get(m.group(2), []) if r["id"] == m.group(3)), None)
+            if row is None:
+                return error(404, "нет позиции")
+            if method == "PUT":
+                row.update({k: v for k, v in (body or {}).items() if k in ("quantity", "price", "reserve", "assortment")})
+            return httpx.Response(200, json=row)
         if m := re.fullmatch(r"entity/(customerorder|demand)/([\w-]+)/positions", path):
             if m.group(2) not in self.db[m.group(1)]:
                 return error(404, "нет документа")
