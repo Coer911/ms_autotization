@@ -525,8 +525,33 @@ async def _loss_mark(run: _Run) -> dict:
         raise Duplicate("customerorder")
     demands = await run.ours("demand")
     demand_id = demands[0]["id"] if demands else ""
-    order = await run.ms.get(f"entity/customerorder/{ours[0]['id']}") if ours else None
+    order_id = ours[0]["id"] if ours else ""
+    if await run.foreign("customerorder") or await run.foreign("demand"):
+        note = ""
+        if ours and not demands and run.writes:
+            mappings = run.store.load_mappings(run.account_id)
+            lines, blockers = _lines(run.store, run.account_id, _last_lines_key(run), mappings)
+            if blockers:
+                note = " Резерв не снят: нет строк снимка."
+            else:
+                await _release(run, ours[0], lines)
+        await run.warn("TOPSELLER", f"{run.account_id} {run.number}: потеря, есть документ TopSeller.{note}")
+        return await run.finish("hold", "topseller_exists", ms_order_id=order_id, ms_demand_id=demand_id)
+    order = await run.ms.get(f"entity/customerorder/{order_id}") if ours else None
     return await _loss(run, order, demand_id)
+
+
+def _last_lines_key(run: _Run) -> str:
+    """У отметки потери строк нет. Берём последний снимок Ozon со строками."""
+    row = run.store.conn.execute(
+        """
+        SELECT event_key FROM fbs_status_history
+        WHERE account_id = ? AND posting_number = ? AND lines_json NOT IN ('', '[]')
+        ORDER BY received_at DESC, event_key DESC LIMIT 1
+        """,
+        (run.account_id, run.number),
+    ).fetchone()
+    return row["event_key"] if row else ""
 
 
 async def _loss(run: _Run, order: dict | None, demand_id: str) -> dict:

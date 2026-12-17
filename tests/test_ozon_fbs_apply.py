@@ -634,3 +634,36 @@ def test_interrupted_directory_migration_reopens(tmp_path):
     finally:
         store.close()
     assert "counterparty" in sql
+
+
+def test_later_snapshot_does_not_clear_loss(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivering")
+    try:
+        mark_loss(settings, "CCR", "100-1-1")
+        store.close()
+        store = Store(settings.database_path)
+        assert _observe(store, settings, "delivering", at="2099-01-01T00:00:00Z") in {"note", "duplicate"}
+        row = seal("CCR", poll_row("CCR", _raw("100-1-1", "delivering"), "UNFULFILLED"),
+                   "2099-01-02T00:00:00Z", settings.accounts[0].route)
+        assert store.record_fbs(row) == "note"
+        outcome = store.posting("CCR", "100-1-1")["outcome"]
+    finally:
+        store.close()
+    assert outcome == "loss"
+
+
+def test_loss_with_topseller_document_releases_our_reserve(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        _run(store, settings, fake)
+        mark_loss(settings, "CCR", "100-1-1")
+        fake.add_order("100-1-1")
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    ours = next(doc for doc in fake.db["customerorder"].values() if doc["externalCode"] == CODE)
+    assert result["detail"] == "topseller_exists"
+    assert fake.position_rows(ours["id"])[0]["reserve"] == 0
+    assert "товар потерян" not in (ours.get("description") or "")

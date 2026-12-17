@@ -82,6 +82,9 @@ def placement(current: dict | None, new: dict) -> str:
         return "current" if current is None else "note"
     if current is None:
         return "current"
+    if current.get("outcome") == "loss":
+        # Потерю подтвердил сотрудник. Снимок Ozon её не снимает: в FBS такого статуса нет.
+        return "note"
     if new.get("order_at", "") < current.get("order_at", ""):
         return "stale"
     if new.get("order_at", "") == current.get("order_at", ""):
