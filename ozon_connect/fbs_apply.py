@@ -1,17 +1,26 @@
 """Исполнитель FBS → МойСклад по схеме TopSeller.
 
-Заказ в статусе «НОВЫЙ ОЗОН / ФБС /» резервирует количество. Отгрузка с тем же
-номером проводится позже и списывает резерв. Статус заказа меняется только когда
-отгрузка уже есть. Чужой документ с этим номером не переписывается.
+Заказ в статусе «НОВЫЙ ОЗОН / ФБС /» резервирует количество. Проведённая отгрузка
+с тем же номером создаётся, только когда Ozon уже принял отправление в доставку
+(delivering или delivered). awaiting_deliver фактическую передачу не доказывает.
+Статус заказа меняется только после отгрузки. Чужой документ не переписывается.
 
-OZON_DRY_RUN=1 или выключенный пилот не вызывают POST и PUT.
-Пилот: OZON_PILOT_WRITE=1, OZON_DRY_RUN=0, один кабинет и один номер отправления.
+Создание документа не повторяется вслепую: перед POST в SQLite пишется намерение,
+при обрыве или 5xx документ ищется по externalCode.
+
+OZON_DRY_RUN=1 или закрытый пилот не вызывают POST и PUT.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import socket
+import uuid
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import resolve_route
@@ -27,77 +36,111 @@ from ozon_connect.fbs_policy import (
 from ozon_connect.store import Store
 
 BASE = "https://api.moysklad.ru/api/remap/1.2"
-_SHIPPED = {"awaiting_deliver", "delivering", "delivered"}
+MSK = ZoneInfo("Europe/Moscow")
+SNAPSHOT_MAX_AGE = timedelta(minutes=15)
+MAPPING_MAX_AGE = timedelta(hours=24)
+LEASE = timedelta(minutes=10)
+DESCRIPTION_MAX = 4096
+DEMAND_STATUSES = frozenset({"delivering", "delivered"})
+
+
+class Uncertain(Exception):
+    """POST мог пройти, документа по externalCode не нашли. Следующий проход ищет снова."""
+
+
+class Duplicate(Exception):
+    pass
 
 
 def our_code(account_id: str, posting_number: str) -> str:
-    return f"{OURS}:{account_id}:{posting_number}"
+    return f"{OURS}-{account_id}-{posting_number}"
 
 
 def kopecks(price: str) -> int:
     return int((Decimal(price) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def _ref(kind: str, uuid: str, path: str | None = None) -> dict:
+def owner_id() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+
+
+def demand_due(status: str, outcome: str) -> bool:
+    return outcome == "delivered" or status in DEMAND_STATUSES
+
+
+def target_state(status: str, outcome: str) -> str:
+    if outcome == "delivered" or status == "delivered":
+        return DELIVERED_STATE
+    if status == "delivering":
+        return DELIVERING_STATE
+    return NEW_STATE
+
+
+def _stamp(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def ms_moment(value: str) -> datetime | None:
+    """Время МойСклад без пояса — московское."""
+    if not value:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=MSK).astimezone(UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def _ref(kind: str, ident: str, path: str | None = None) -> dict:
     return {"meta": {
-        "href": f"{BASE}/entity/{path or kind}/{uuid}",
+        "href": f"{BASE}/entity/{path or kind}/{ident}",
         "type": kind,
         "mediaType": "application/json",
     }}
 
 
-def _state_ref(uuid: str) -> dict:
-    return _ref("state", uuid, "customerorder/metadata/states")
-
-
-def _needs_demand(status: str, outcome: str) -> bool:
-    return outcome == "delivered" or status in _SHIPPED or status == "delivered"
-
-
-def _target_state(status: str, outcome: str) -> str:
-    if outcome == "delivered" or status == "delivered":
-        return DELIVERED_STATE
-    if status in {"awaiting_deliver", "delivering"}:
-        return DELIVERING_STATE
-    return NEW_STATE
-
-
-def _is_ours(doc: dict, account_id: str, posting_number: str) -> bool:
-    return doc.get("externalCode") == our_code(account_id, posting_number)
+def _state_ref(ident: str) -> dict:
+    return _ref("state", ident, "customerorder/metadata/states")
 
 
 def _href_id(ref: dict | None) -> str:
     href = ((ref or {}).get("meta") or {}).get("href") or ""
-    return href.rstrip("/").rsplit("/", 1)[-1]
+    return href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
 
 
-async def _named(ms, entity: str, name: str) -> list[dict]:
-    rows: list[dict] = []
-    async for row in ms.iterate(f"entity/{entity}", limit=100, filter=f"name={name}"):
-        rows.append(row)
-        if len(rows) > 5:
-            break
-    return rows
+def _uncertain(error: Exception) -> bool:
+    import httpx
+
+    from hub.moysklad.client import MoySkladError
+
+    if isinstance(error, httpx.TransportError):
+        return True
+    return isinstance(error, MoySkladError) and error.status >= 500
 
 
-async def _free_stock(ms, store_id: str, assortment_ids: list[str]) -> dict[str, float]:
-    if not assortment_ids:
-        return {}
-    filt = "assortmentId=" + ",".join(assortment_ids) + f";storeId={store_id}"
-    payload = await ms.get(
-        "report/stock/bystore/current",
-        stockType="freeStock",
-        filter=filt,
-    )
-    rows = payload if isinstance(payload, list) else []
-    found: dict[str, float] = {item: 0.0 for item in assortment_ids}
-    for row in rows:
-        if not isinstance(row, dict) or row.get("storeId") != store_id:
-            continue
-        assortment = row.get("assortmentId")
-        if assortment in found:
-            found[assortment] = float(row.get("freeStock") or 0)
-    return found
+def need_by_id(lines: list[dict]) -> dict[str, int]:
+    """Две строки Ozon на один товар МойСклад — одно требование к остатку."""
+    need: dict[str, int] = defaultdict(int)
+    for line in lines:
+        need[line["ms_id"]] += line["quantity"]
+    return dict(need)
+
+
+def held_by_id(positions: list[dict], field: str) -> dict[str, float]:
+    have: dict[str, float] = defaultdict(float)
+    for position in positions:
+        have[_href_id(position.get("assortment"))] += float(position.get(field) or 0)
+    return dict(have)
 
 
 def _positions(lines: list[dict], *, reserve: bool | None) -> list[dict]:
@@ -121,12 +164,89 @@ def _uuid(directory: dict, role: str, name: str) -> str:
     return row["uuid"]
 
 
-class _Gate:
-    def __init__(self, settings, account_id: str, posting_number: str, writes: bool | None):
+async def _rows(ms, path: str, **params) -> list[dict]:
+    found: list[dict] = []
+    async for row in ms.iterate(path, limit=100, **params):
+        found.append(row)
+        if len(found) > 5:
+            break
+    return found
+
+
+async def _positions_of(ms, entity: str, ident: str) -> list[dict]:
+    """Позиции документа отдельным запросом: в самом документе это MetaArray без rows."""
+    payload = await ms.get(f"entity/{entity}/{ident}/positions", limit=1000)
+    rows = payload.get("rows") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise OzonError(f"позиции {entity} без rows", "MS_SHAPE")
+    return rows
+
+
+async def free_stock(ms, store_id: str, assortment_ids: list[str]) -> dict[str, float]:
+    if not assortment_ids:
+        return {}
+    payload = await ms.get(
+        "report/stock/bystore/current",
+        stockType="freeStock",
+        filter="assortmentId=" + ",".join(sorted(assortment_ids)) + f";storeId={store_id}",
+    )
+    if not isinstance(payload, list):
+        raise OzonError("отчёт остатков не списком", "MS_SHAPE")
+    found = {item: 0.0 for item in assortment_ids}
+    for row in payload:
+        if isinstance(row, dict) and row.get("storeId") == store_id and row.get("assortmentId") in found:
+            found[row["assortmentId"]] += float(row.get("freeStock") or 0)
+    return found
+
+
+def _short(need: dict[str, int], free: dict[str, float], mine: dict[str, float] | None = None) -> list[str]:
+    mine = mine or {}
+    return sorted(ident for ident, qty in need.items() if free.get(ident, 0) + mine.get(ident, 0) < qty)
+
+
+class _Run:
+    def __init__(self, store, settings, account, posting, ms, now, writes, alert):
+        self.store = store
         self.settings = settings
-        self.account_id = account_id
-        self.posting_number = posting_number
-        self.writes = settings.pilot_open(account_id, posting_number) if writes is None else writes
+        self.account = account
+        self.posting = posting
+        self.ms = ms
+        self.now = now
+        self.number = posting["posting_number"]
+        self.account_id = posting["account_id"]
+        self.code = our_code(self.account_id, self.number)
+        self.writes = settings.pilot_open(self.account_id, self.number) if writes is None else writes
+        self.alert = alert
+
+    async def finish(self, phase: str, detail: str, **ids) -> dict:
+        self.store.save_apply(self.account_id, self.number, phase, detail, self.now, **ids)
+        return {"posting_number": self.number, "phase": phase, "detail": detail, **ids}
+
+    async def warn(self, code: str, message: str) -> None:
+        # Сухой прогон по всем отправлениям в Telegram не пишет: там ничего не теряется.
+        if self.alert is not None and self.writes:
+            await self.alert(self.store, self.settings, self.account_id, self.number, code, message, self.now)
+
+    async def ours(self, entity: str) -> list[dict]:
+        return await _rows(self.ms, f"entity/{entity}", filter=f"externalCode={self.code}")
+
+    async def foreign(self, entity: str) -> list[dict]:
+        rows = await _rows(self.ms, f"entity/{entity}", filter=f"name={self.number}")
+        return [row for row in rows if row.get("externalCode") != self.code]
+
+    async def create(self, entity: str, body: dict, **ids) -> dict:
+        self.store.save_apply(self.account_id, self.number, f"{entity}_pending", "post", self.now, **ids)
+        try:
+            return await self.ms.post(f"entity/{entity}", body, retry=False)
+        except Exception as error:
+            if not _uncertain(error):
+                raise
+            found = await self.ours(entity)
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                raise Duplicate(entity) from None
+            raise Uncertain(entity) from None
 
 
 async def apply_posting(
@@ -139,208 +259,259 @@ async def apply_posting(
     *,
     writes: bool | None = None,
     alert=None,
+    owner: str | None = None,
 ) -> dict:
-    """Один номер. Обрыв после заказа оставляет id в fbs_apply, повтор отгрузку не дублирует."""
+    """Один номер под арендой. Второй исполнитель того же номера получает busy."""
+    owner = owner or owner_id()
+    moment = _parse(now) or datetime.now(UTC)
     number = posting["posting_number"]
     account_id = posting["account_id"]
-    gate = _Gate(settings, account_id, number, writes)
-    saved = store.apply_row(account_id, number)
-    route = resolve_route(account.route, posting.get("warehouse_id") or "")
+    if not store.take_lease(account_id, number, owner, now, _stamp(moment + LEASE)):
+        return {"posting_number": number, "phase": "busy", "detail": "lease"}
+    run = _Run(store, settings, account, posting, ms, now, writes, alert)
+    try:
+        return await _apply(run, moment)
+    except Uncertain as error:
+        await run.warn("UNCERTAIN", f"{account_id} {number}: {error} не подтверждён, повтор после поиска")
+        return await run.finish("uncertain", str(error))
+    except Duplicate as error:
+        await run.warn("DUPLICATE", f"{account_id} {number}: несколько своих {error}")
+        return await run.finish("hold", f"duplicate_{error}")
+    except Exception as error:
+        await run.warn("APPLY", f"{account_id} {number}: сбой {type(error).__name__}")
+        return await run.finish("failed", type(error).__name__)
+    finally:
+        store.drop_lease(account_id, number, owner)
+
+
+def _fresh(run: _Run, moment: datetime, lines: list[dict]) -> str:
+    seen = _parse(run.store.seen_at(run.posting["event_key"]) or run.posting.get("received_at") or "")
+    if seen is None or moment - seen > SNAPSHOT_MAX_AGE:
+        return "snapshot_stale"
+    latest = run.store.latest_run(run.account_id)
+    finished = _parse(latest["finished_at"] or "") if latest is not None else None
+    if latest is None or latest["status"] != "complete" or finished is None or moment - finished > MAPPING_MAX_AGE:
+        return "mapping_stale"
+    for line in lines:
+        verified = _parse(line.get("verified_at") or "")
+        if verified is None or moment - verified > MAPPING_MAX_AGE:
+            return "mapping_stale"
+    return ""
+
+
+async def _apply(run: _Run, moment: datetime) -> dict:
+    store, number, account_id = run.store, run.number, run.account_id
+    route = resolve_route(run.account.route, run.posting.get("warehouse_id") or "")
     directory = {(row["role"], row["name"]): dict(row) for row in store.directory(account_id)}
-    lines, blockers = _lines(store, account_id, posting["event_key"], store.load_mappings(account_id))
-
-    async def finish(phase: str, detail: str, **ids) -> dict:
-        store.save_apply(account_id, number, phase, detail, now, **ids)
-        return {"posting_number": number, "phase": phase, "detail": detail, **ids}
-
-    async def warn(code: str, message: str) -> None:
-        if alert is not None:
-            await alert(store, settings, account_id, number, code, message, now)
-
+    lines, blockers = _lines(store, account_id, run.posting["event_key"], store.load_mappings(account_id))
     if blockers or not route["route_ready"]:
         reason = ",".join(blockers or ["route_not_ready"])
-        await warn("MAPPING", f"{account_id} {number}: {reason}")
-        return await finish("blocked", reason)
-
+        await run.warn("MAPPING", f"{account_id} {number}: {reason}")
+        return await run.finish("blocked", reason)
     refs = {
         "organization": _uuid(directory, "organization", route["organization"]),
         "project": _uuid(directory, "project", route["project"]),
         "store": _uuid(directory, "store", route["ms_store"]),
-        "counterparty": _uuid(directory, "counterparty", account.route.counterparty),
-        "contract": _uuid(directory, "contract", account.route.contract),
-        "saleschannel": _uuid(directory, "saleschannel", account.route.sales_channel),
+        "counterparty": _uuid(directory, "counterparty", run.account.route.counterparty),
+        "contract": _uuid(directory, "contract", run.account.route.contract),
+        "saleschannel": _uuid(directory, "saleschannel", run.account.route.sales_channel),
         "new_state": _uuid(directory, "customerorder_state", NEW_STATE),
     }
-    missing = [name for name, uuid in refs.items() if not uuid]
+    missing = [name for name, ident in refs.items() if not ident]
     if missing:
         detail = "directory:" + ",".join(missing)
-        await warn("DIRECTORY", f"{account_id} {number}: {detail}")
-        return await finish("blocked", detail)
+        await run.warn("DIRECTORY", f"{account_id} {number}: {detail}")
+        return await run.finish("blocked", detail)
+    stale = _fresh(run, moment, lines)
+    if stale:
+        return await run.finish("blocked", stale)
+    if run.ms is None:
+        return await run.finish("blocked", "no_client")
 
-    outcome = posting.get("outcome") or ""
-    status = posting.get("status") or ""
-    if ms is None:
-        return await finish("blocked", "no_client")
+    outcome = run.posting.get("outcome") or ""
+    status = run.posting.get("status") or ""
+    need = need_by_id(lines)
 
-    orders = await _named(ms, "customerorder", number)
-    ours = [row for row in orders if _is_ours(row, account_id, number)]
-    foreign = [row for row in orders if not _is_ours(row, account_id, number)]
-    if foreign and not ours:
-        await warn("TOPSELLER", f"{account_id} {number}: документ уже есть, новый не создаю")
-        return await finish("hold", "topseller_exists")
+    ours = await run.ours("customerorder")
     if len(ours) > 1:
-        await warn("DUPLICATE", f"{account_id} {number}: несколько своих заказов")
-        return await finish("hold", "duplicate_order")
-
+        raise Duplicate("customerorder")
+    foreign = await run.foreign("customerorder")
     order = ours[0] if ours else None
-    if order is None and saved and saved["ms_order_id"]:
-        try:
-            loaded = await ms.get(f"entity/customerorder/{saved['ms_order_id']}")
-        except Exception as error:
-            await warn("RESUME", f"{account_id} {number}: не прочитать заказ после обрыва")
-            return await finish("failed", type(error).__name__)
-        if _is_ours(loaded, account_id, number):
-            order = loaded
+    our_demands = await run.ours("demand")
+    if len(our_demands) > 1:
+        raise Duplicate("demand")
+    demand = our_demands[0] if our_demands else None
+    foreign_demands = await run.foreign("demand")
+    order_id = (order or {}).get("id", "")
+    demand_id = (demand or {}).get("id", "")
+
+    if foreign or foreign_demands:
+        if order is not None and demand is None and run.writes:
+            await _release(run, order, lines)
+        await run.warn("TOPSELLER", f"{account_id} {number}: документ TopSeller с этим номером, свой не веду")
+        return await run.finish("hold", "topseller_exists", ms_order_id=order_id, ms_demand_id=demand_id)
+
+    if order is not None:
+        order = await run.ms.get(f"entity/customerorder/{order_id}")
+        mismatch = _order_mismatch(order, refs)
+        if mismatch:
+            await run.warn("ORDER_MISMATCH", f"{account_id} {number}: {mismatch}")
+            return await run.finish("hold", f"order_mismatch:{mismatch}", ms_order_id=order_id)
 
     if outcome == "returned_to_warehouse":
-        await warn("RETURN", f"{account_id} {number}: возврат на склад Ozon, документ возврата не создаю")
-        return await finish("hold", "return")
+        await run.warn("RETURN", f"{account_id} {number}: возврат на склад Ozon, документ возврата не создаю")
+        return await run.finish("hold", "return", ms_order_id=order_id, ms_demand_id=demand_id)
     if outcome == "loss":
-        await warn("LOSS", LOSS_COMMENT.format(posting=number))
-        return await finish("hold", "loss")
-
-    demands = await _named(ms, "demand", number)
-    our_demands = [row for row in demands if _is_ours(row, account_id, number)]
-    foreign_demands = [row for row in demands if not _is_ours(row, account_id, number)]
-    if foreign_demands:
-        await warn("TOPSELLER", f"{account_id} {number}: отгрузка уже есть, вторую не создаю")
-        return await finish("hold", "topseller_demand", ms_order_id=(order or {}).get("id", ""))
-    demand = our_demands[0] if our_demands else None
+        return await _loss(run, order, demand_id)
 
     if outcome == "cancelled":
-        if demand is not None or (saved and saved["ms_demand_id"]):
-            await warn("CANCEL_AFTER_SHIP", f"{account_id} {number}: отмена после отгрузки, списание не трогаю")
-            return await finish("hold", "cancel_after_ship", ms_order_id=(order or {}).get("id", ""))
+        if demand is not None:
+            await run.warn("CANCEL_AFTER_SHIP", f"{account_id} {number}: отмена после отгрузки, списание не трогаю")
+            return await run.finish("hold", "cancel_after_ship", ms_order_id=order_id, ms_demand_id=demand_id)
         if order is None:
-            return await finish("skip", "cancel_without_order")
+            return await run.finish("skip", "cancel_without_order")
         cancel_id = _uuid(directory, "customerorder_state", CANCEL_STATE)
         if not cancel_id:
-            await warn("DIRECTORY", f"{account_id} {number}: нет статуса {CANCEL_STATE}")
-            return await finish("blocked", f"state:{CANCEL_STATE}", ms_order_id=order["id"])
-        if not gate.writes:
-            return await finish("blocked", "cancel_order", ms_order_id=order["id"])
-        await _put_order(ms, order, lines, cancel_id, reserve_zero=True)
-        return await finish("done", "cancelled", ms_order_id=order["id"])
+            await run.warn("DIRECTORY", f"{account_id} {number}: нет статуса {CANCEL_STATE}")
+            return await run.finish("blocked", f"state:{CANCEL_STATE}", ms_order_id=order_id)
+        positions = await _positions_of(run.ms, "customerorder", order_id)
+        if _state_name(order) == CANCEL_STATE and not any(held_by_id(positions, "reserve").values()):
+            return await run.finish("done", "cancelled", ms_order_id=order_id)
+        if not run.writes:
+            return await run.finish("blocked", "cancel_order", ms_order_id=order_id)
+        await _put_positions(run, order_id, lines, reserve=False, state_id=cancel_id)
+        return await run.finish("done", "cancelled", ms_order_id=order_id)
 
     if order is None:
-        if not gate.writes:
-            return await finish("blocked", "create_order")
-        stock = await _free_stock(ms, refs["store"], [line["ms_id"] for line in lines])
-        short = [line["offer_id"] for line in lines if stock.get(line["ms_id"], 0) < line["quantity"]]
-        reserve = not short
+        if not run.writes:
+            return await run.finish("blocked", "create_order")
+        short = _short(need, await free_stock(run.ms, refs["store"], list(need)))
         if short:
-            await warn("STOCK", f"{account_id} {number}: не хватает остатка, заказ без резерва и без отгрузки")
-        try:
-            order = await ms.post("entity/customerorder", _order_body(
-                account_id, number, lines, refs, reserve=reserve,
-            ))
-        except Exception as error:
-            await warn("APPLY", f"{account_id} {number}: заказ не создан")
-            return await finish("failed", type(error).__name__)
-        store.save_apply(account_id, number, "order_created", "order", now, ms_order_id=order["id"])
+            await run.warn("STOCK", f"{account_id} {number}: свободного остатка мало, заказ без резерва и без отгрузки")
+        order = await run.create("customerorder", _order_body(run, lines, refs, reserve=not short))
+        order_id = order["id"]
+        store.save_apply(account_id, number, "order_created", "order", run.now, ms_order_id=order_id)
+        if await run.foreign("customerorder"):
+            await _release(run, order, lines)
+            await run.warn("TOPSELLER", f"{account_id} {number}: TopSeller создал заказ параллельно, резерв снят")
+            return await run.finish("hold", "topseller_race", ms_order_id=order_id)
         if short:
-            return await finish("hold", "stock_short", ms_order_id=order["id"])
+            return await run.finish("hold", "stock_short", ms_order_id=order_id)
 
-    if demand is None and _qty_differs(order, lines) and outcome != "cancelled":
-        if not gate.writes:
-            return await finish("blocked", "update_qty", ms_order_id=order["id"])
-        await _put_order(ms, order, lines, refs["new_state"], reserve_zero=False)
-        order = await ms.get(f"entity/customerorder/{order['id']}")
+    positions = await _positions_of(run.ms, "customerorder", order_id)
+    if demand is None and held_by_id(positions, "quantity") != {k: float(v) for k, v in need.items()}:
+        if not run.writes:
+            return await run.finish("blocked", "update_qty", ms_order_id=order_id)
+        mine = held_by_id(positions, "reserve")
+        short = _short(need, await free_stock(run.ms, refs["store"], list(need)), mine)
+        await _put_positions(run, order_id, lines, reserve=not short, state_id="")
+        if short:
+            await run.warn("STOCK", f"{account_id} {number}: новое количество без резерва, остатка мало")
+            return await run.finish("hold", "stock_short", ms_order_id=order_id)
+        positions = await _positions_of(run.ms, "customerorder", order_id)
 
-    if not _needs_demand(status, outcome):
-        return await finish("done", "order_only", ms_order_id=order["id"])
+    if not demand_due(status, outcome):
+        return await run.finish("done", "order_only", ms_order_id=order_id)
 
-    if demand is None and saved and saved["ms_demand_id"]:
-        try:
-            demand = await ms.get(f"entity/demand/{saved['ms_demand_id']}")
-        except Exception:
-            demand = None
-    if demand is not None and _qty_differs(order, lines):
-        await warn("PARTIAL", f"{account_id} {number}: количество изменилось после отгрузки, списание не меняю")
-        return await finish(
-            "hold", "partial_after_ship", ms_order_id=order["id"], ms_demand_id=demand["id"],
-        )
-
-    if demand is None:
-        if not gate.writes:
-            return await finish("blocked", "create_demand", ms_order_id=order["id"])
-        fresh = await ms.get(f"entity/customerorder/{order['id']}")
-        if not _reserved_enough(fresh, lines):
-            stock = await _free_stock(ms, refs["store"], [line["ms_id"] for line in lines])
-            short = [line["offer_id"] for line in lines if stock.get(line["ms_id"], 0) < line["quantity"]]
+    if demand is not None:
+        demand = await run.ms.get(f"entity/demand/{demand_id}")
+        problem = await _demand_problem(run, demand, order_id, need)
+        if problem:
+            await run.warn("DEMAND_MISMATCH", f"{account_id} {number}: {problem}, списание не меняю")
+            return await run.finish("hold", f"demand_mismatch:{problem}", ms_order_id=order_id, ms_demand_id=demand_id)
+    else:
+        if not run.writes:
+            return await run.finish("blocked", "create_demand", ms_order_id=order_id)
+        reserved = held_by_id(positions, "reserve")
+        if any(reserved.get(ident, 0) < qty for ident, qty in need.items()):
+            short = _short(need, await free_stock(run.ms, refs["store"], list(need)), reserved)
             if short:
-                await warn("STOCK", f"{account_id} {number}: отгрузка не создана, остатка не хватает")
-                return await finish("hold", "stock_short", ms_order_id=order["id"])
-        state_name = _target_state(status, outcome)
-        state_id = _uuid(directory, "customerorder_state", state_name)
-        if not state_id:
-            await warn("DIRECTORY", f"{account_id} {number}: нет статуса {state_name}")
-            return await finish("blocked", f"state:{state_name}", ms_order_id=order["id"])
-        try:
-            demand = await ms.post("entity/demand", _demand_body(
-                account_id, number, lines, refs, order["id"],
-            ))
-        except Exception as error:
-            await warn("APPLY", f"{account_id} {number}: отгрузка не создана, заказ уже есть")
-            return await finish("failed", type(error).__name__, ms_order_id=order["id"])
-        store.save_apply(
-            account_id, number, "demand_created", "demand", now,
-            ms_order_id=order["id"], ms_demand_id=demand["id"],
-        )
-    elif not gate.writes:
-        return await finish(
-            "blocked", "set_state", ms_order_id=order["id"], ms_demand_id=demand["id"],
-        )
+                await run.warn("STOCK", f"{account_id} {number}: отгрузка не создана, остатка мало")
+                return await run.finish("hold", "stock_short", ms_order_id=order_id)
+        if await run.foreign("demand"):
+            await run.warn("TOPSELLER", f"{account_id} {number}: TopSeller уже создал отгрузку")
+            return await run.finish("hold", "topseller_race", ms_order_id=order_id)
+        demand = await run.create("demand", _demand_body(run, lines, refs, order_id), ms_order_id=order_id)
+        demand_id = demand["id"]
+        store.save_apply(account_id, number, "demand_created", "demand", run.now,
+                         ms_order_id=order_id, ms_demand_id=demand_id)
 
-    state_name = _target_state(status, outcome)
+    state_name = target_state(status, outcome)
     state_id = _uuid(directory, "customerorder_state", state_name)
     if not state_id:
-        await warn("DIRECTORY", f"{account_id} {number}: нет статуса {state_name}")
-        return await finish(
-            "blocked", f"state:{state_name}",
-            ms_order_id=order["id"], ms_demand_id=demand["id"],
-        )
-    if not gate.writes:
-        return await finish(
-            "blocked", "set_state", ms_order_id=order["id"], ms_demand_id=demand["id"],
-        )
-    current_state = ((order.get("state") or {}).get("name")) or ""
-    if current_state != state_name:
-        await ms.put(f"entity/customerorder/{order['id']}", {"state": _state_ref(state_id)})
-    return await finish(
-        "done", state_name, ms_order_id=order["id"], ms_demand_id=demand["id"],
+        await run.warn("DIRECTORY", f"{account_id} {number}: нет статуса {state_name}")
+        return await run.finish("blocked", f"state:{state_name}", ms_order_id=order_id, ms_demand_id=demand_id)
+    if _state_name(order) != state_name:
+        if not run.writes:
+            return await run.finish("blocked", "set_state", ms_order_id=order_id, ms_demand_id=demand_id)
+        await run.ms.put(f"entity/customerorder/{order_id}", {"state": _state_ref(state_id)})
+    return await run.finish("done", state_name, ms_order_id=order_id, ms_demand_id=demand_id)
+
+
+def _state_name(doc: dict | None) -> str:
+    return (((doc or {}).get("state")) or {}).get("name") or ""
+
+
+def _order_mismatch(order: dict, refs: dict) -> str:
+    checks = (
+        ("organization", "organization"),
+        ("agent", "counterparty"),
+        ("project", "project"),
+        ("store", "store"),
     )
+    for field, role in checks:
+        if _href_id(order.get(field)) != refs[role]:
+            return field
+    return ""
 
 
-def _qty_differs(order: dict, lines: list[dict]) -> bool:
-    have: dict[str, float] = {}
-    for position in order.get("positions") or []:
-        have[_href_id(position.get("assortment"))] = float(position.get("quantity") or 0)
-    return any(have.get(line["ms_id"], 0) != line["quantity"] for line in lines)
+async def _demand_problem(run: _Run, demand: dict, order_id: str, need: dict[str, int]) -> str:
+    if demand.get("externalCode") != run.code:
+        return "foreign"
+    if demand.get("applicable") is not True:
+        return "not_applicable"
+    if _href_id(demand.get("customerOrder")) != order_id:
+        return "wrong_order"
+    positions = await _positions_of(run.ms, "demand", demand["id"])
+    if held_by_id(positions, "quantity") != {k: float(v) for k, v in need.items()}:
+        return "quantity"
+    return ""
 
 
-def _reserved_enough(order: dict, lines: list[dict]) -> bool:
-    have: dict[str, float] = {}
-    for position in order.get("positions") or []:
-        assortment = _href_id(position.get("assortment"))
-        have[assortment] = float(position.get("reserve") or 0)
-    return all(have.get(line["ms_id"], 0) >= line["quantity"] for line in lines)
+async def _release(run: _Run, order: dict, lines: list[dict]) -> None:
+    await _put_positions(run, order["id"], lines, reserve=False, state_id="")
 
 
-def _order_body(account_id, number, lines, refs, *, reserve: bool) -> dict:
+async def _put_positions(run: _Run, order_id: str, lines: list[dict], *, reserve: bool, state_id: str) -> None:
+    body: dict = {"positions": _positions(lines, reserve=reserve)}
+    if state_id:
+        body["state"] = _state_ref(state_id)
+    await run.ms.put(f"entity/customerorder/{order_id}", body)
+
+
+async def _loss(run: _Run, order: dict | None, demand_id: str) -> dict:
+    comment = LOSS_COMMENT.format(posting=run.number)
+    if order is None:
+        await run.warn("LOSS", f"{run.account_id} {run.number}: потеря, своего заказа нет. {comment}")
+        return await run.finish("hold", "loss_no_order", ms_demand_id=demand_id)
+    current = order.get("description") or ""
+    if comment in current:
+        return await run.finish("done", "loss_commented", ms_order_id=order["id"], ms_demand_id=demand_id)
+    text = f"{current.rstrip()}\n{comment}" if current.strip() else comment
+    if len(text) > DESCRIPTION_MAX:
+        await run.warn("LOSS", f"{run.account_id} {run.number}: комментарий не помещается, нужен сотрудник")
+        return await run.finish("hold", "loss_comment_too_long", ms_order_id=order["id"])
+    if not run.writes:
+        return await run.finish("blocked", "loss_comment", ms_order_id=order["id"], ms_demand_id=demand_id)
+    await run.ms.put(f"entity/customerorder/{order['id']}", {"description": text})
+    await run.warn("LOSS", comment)
+    return await run.finish("done", "loss_commented", ms_order_id=order["id"], ms_demand_id=demand_id)
+
+
+def _common(run: _Run, refs: dict) -> dict:
     return {
-        "name": number,
-        "externalCode": our_code(account_id, number),
+        "name": run.number,
+        "externalCode": run.code,
         "applicable": True,
         "organization": _ref("organization", refs["organization"]),
         "agent": _ref("counterparty", refs["counterparty"]),
@@ -348,84 +519,140 @@ def _order_body(account_id, number, lines, refs, *, reserve: bool) -> dict:
         "project": _ref("project", refs["project"]),
         "contract": _ref("contract", refs["contract"]),
         "salesChannel": _ref("saleschannel", refs["saleschannel"]),
+    }
+
+
+def _order_body(run: _Run, lines, refs, *, reserve: bool) -> dict:
+    return {
+        **_common(run, refs),
         "state": _state_ref(refs["new_state"]),
         "positions": _positions(lines, reserve=reserve),
     }
 
 
-def _demand_body(account_id, number, lines, refs, order_id: str) -> dict:
+def _demand_body(run: _Run, lines, refs, order_id: str) -> dict:
     return {
-        "name": number,
-        "externalCode": our_code(account_id, number),
-        "applicable": True,
-        "organization": _ref("organization", refs["organization"]),
-        "agent": _ref("counterparty", refs["counterparty"]),
-        "store": _ref("store", refs["store"]),
-        "project": _ref("project", refs["project"]),
-        "contract": _ref("contract", refs["contract"]),
-        "salesChannel": _ref("saleschannel", refs["saleschannel"]),
+        **_common(run, refs),
         "customerOrder": _ref("customerorder", order_id),
         "positions": _positions(lines, reserve=None),
     }
 
 
-async def _put_order(ms, order, lines, state_id: str, *, reserve_zero: bool) -> None:
-    if not state_id:
-        raise OzonError("нет статуса заказа", "DIRECTORY")
-    positions = []
-    for line in lines:
-        row = {
-            "quantity": line["quantity"],
-            "price": kopecks(line["price"]),
-            "assortment": _ref(line["ms_type"], line["ms_id"]),
-            "reserve": 0 if reserve_zero else line["quantity"],
-        }
-        positions.append(row)
-    await ms.put(f"entity/customerorder/{order['id']}", {
-        "state": _state_ref(state_id),
-        "positions": positions,
-    })
+def _chosen(settings, account: str | None):
+    if not settings.database_path.exists():
+        raise OzonError("базы ещё нет, сначала fbs-poll и import", "NO_DATABASE")
+    if account and account not in {item.id for item in settings.accounts}:
+        raise OzonError(f"кабинет {account} не задан в OZON_ACCOUNTS", "BAD_ACCOUNT")
+    chosen = [item for item in settings.accounts if account in (None, "", item.id)]
+    if not chosen:
+        raise OzonError("в OZON_ACCOUNTS нет кабинетов", "BAD_ACCOUNT")
+    return chosen
+
+
+async def _client(settings):
+    if not settings.moysklad_token:
+        return None
+    from hub.moysklad.client import MoySklad
+
+    return MoySklad(settings.moysklad_token, rps=settings.moysklad_rps)
 
 
 def run_apply(settings, account: str | None = None) -> str:
-    path = settings.database_path
-    if not path.exists():
-        raise OzonError("базы ещё нет, сначала fbs-poll и import", "NO_DATABASE")
-    chosen = [item for item in settings.accounts if account in (None, "", item.id)]
-    if account and account not in {item.id for item in settings.accounts}:
-        raise OzonError(f"кабинет {account} не задан в OZON_ACCOUNTS", "BAD_ACCOUNT")
-    if not chosen:
-        raise OzonError("в OZON_ACCOUNTS нет кабинетов", "BAD_ACCOUNT")
-    return asyncio.run(_run(settings, chosen))
+    return asyncio.run(_run(settings, _chosen(settings, account)))
 
 
 async def _run(settings, accounts) -> str:
-    from datetime import UTC, datetime
-
     from ozon_connect.alerts import send_alert
 
-    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = _stamp(datetime.now(UTC))
     store = Store(settings.database_path)
-    ms = None
+    ms = await _client(settings)
     try:
-        if settings.moysklad_token:
-            from hub.moysklad.client import MoySklad
-
-            ms = MoySklad(settings.moysklad_token, rps=settings.moysklad_rps)
-            await ms.__aenter__()
         lines = []
         for account in accounts:
             for posting in store.postings(account.id):
                 if settings.external_writes_allowed and not settings.pilot_open(account.id, posting["posting_number"]):
                     continue
-                result = await apply_posting(
-                    store, settings, account, dict(posting), ms, now, alert=send_alert,
-                )
+                result = await apply_posting(store, settings, account, dict(posting), ms, now, alert=send_alert)
                 lines.append(f"{result['phase']}\t{result['posting_number']}\t{result['detail']}")
-        if not lines:
-            lines.append("отправлений нет")
-        return "\n".join(lines) + "\n"
+        return "\n".join(lines or ["отправлений нет"]) + "\n"
     finally:
         if ms is not None:
-            await ms.__aexit__(None, None, None)
+            await ms.close()
         store.close()
+
+
+def run_ms_audit(settings, account: str | None = None, limit: int = 40) -> str:
+    return asyncio.run(_audit(settings, _chosen(settings, account), limit))
+
+
+async def _audit(settings, accounts, limit: int) -> str:
+    """Только GET. Печатает формы ответов и момент отгрузки TopSeller без идентификаторов."""
+    ms = await _client(settings)
+    if ms is None:
+        raise OzonError("нет OZON_MOYSKLAD_TOKEN", "NO_TOKEN")
+    store = Store(settings.database_path)
+    out: list[str] = []
+    try:
+        for account in accounts:
+            buckets: dict[str, int] = defaultdict(int)
+            shape: dict[str, bool] = {}
+            history = [dict(row) for row in store.fbs_history(account.id)]
+            for posting in store.postings(account.id)[:max(1, limit)]:
+                number = posting["posting_number"]
+                orders = await _rows(ms, "entity/customerorder", filter=f"name={number}")
+                demands = await _rows(ms, "entity/demand", filter=f"name={number}")
+                if orders and "order" not in shape:
+                    positions = await ms.get(f"entity/customerorder/{orders[0]['id']}/positions", limit=1000)
+                    rows = positions.get("rows") if isinstance(positions, dict) else None
+                    shape["order"] = True
+                    shape["order.positions_is_metaarray"] = isinstance(orders[0].get("positions"), dict)
+                    shape["order.positions.rows"] = isinstance(rows, list)
+                    first = rows[0] if isinstance(rows, list) and rows else {}
+                    shape["position.assortment.href"] = bool(_href_id(first.get("assortment")))
+                    shape["position.quantity"] = "quantity" in first
+                    shape["position.reserve"] = "reserve" in first
+                    shape["order.externalCode"] = "externalCode" in orders[0]
+                if demands and "demand" not in shape:
+                    shape["demand"] = True
+                    shape["demand.customerOrder"] = bool(_href_id(demands[0].get("customerOrder")))
+                    shape["demand.applicable"] = "applicable" in demands[0]
+                    shape["demand.created"] = ms_moment(demands[0].get("created") or "") is not None
+                buckets[_trigger_bucket(history, number, demands)] += 1
+            store_name = account.route.store
+            ids = [row["uuid"] for row in store.directory(account.id) if row["role"] == "store" and row["name"] == store_name]
+            if ids and ids[0]:
+                report = await ms.get("report/stock/bystore/current", stockType="freeStock", filter=f"storeId={ids[0]}")
+                shape["stock.report_is_list"] = isinstance(report, list)
+            out.append(f"{account.id}: формы ответов МойСклад")
+            out.extend(f"  {key}\t{value}" for key, value in sorted(shape.items()))
+            out.append(f"{account.id}: отгрузка TopSeller относительно статусов Ozon (первое наблюдение опросом)")
+            out.extend(f"  {key}\t{value}" for key, value in sorted(buckets.items()))
+        return "\n".join(out) + "\n"
+    finally:
+        await ms.close()
+        store.close()
+
+
+def _trigger_bucket(history: list[dict], number: str, demands: list[dict]) -> str:
+    if not demands:
+        return "нет_отгрузки"
+    created = ms_moment(demands[0].get("created") or "")
+    if created is None:
+        return "нет_даты_отгрузки"
+    first: dict[str, datetime] = {}
+    for row in history:
+        if row["posting_number"] != number:
+            continue
+        seen = _parse(row["received_at"])
+        if seen is not None and row["status"] and row["status"] not in first:
+            first[row["status"]] = seen
+    if not first:
+        return "статусы_не_наблюдались"
+    if "delivering" in first and created >= first["delivering"]:
+        return "после_delivering"
+    if "awaiting_deliver" in first and created >= first["awaiting_deliver"]:
+        return "после_awaiting_deliver_до_delivering"
+    if "awaiting_packaging" in first and created >= first["awaiting_packaging"]:
+        return "после_awaiting_packaging"
+    return "раньше_первого_наблюдения"

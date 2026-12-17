@@ -187,6 +187,7 @@ def _lines(store: Store, account_id: str, event_key: str, mappings: dict) -> tup
             "mapping_status": status,
             "ms_id": ms_id,
             "ms_type": link.ms_type if link is not None and link.status == "matched" else None,
+            "verified_at": link.last_verified_at if link is not None else "",
         })
         if not offer_id:
             blockers.append("line_empty_offer_id")

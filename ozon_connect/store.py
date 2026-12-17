@@ -148,6 +148,17 @@ CREATE TABLE IF NOT EXISTS fbs_apply (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (account_id, posting_number)
 );
+CREATE TABLE IF NOT EXISTS fbs_seen (
+    event_key TEXT PRIMARY KEY COLLATE BINARY,
+    seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fbs_lease (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    owner TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, posting_number)
+);
 CREATE TABLE IF NOT EXISTS fbs_alerts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL COLLATE BINARY,
@@ -370,6 +381,7 @@ class Store:
                     row["source"], row["received_at"],
                 ),
             )
+            self._mark_seen(row["event_key"], row["received_at"])
             if cursor.rowcount == 0:
                 self.conn.commit()
                 return "duplicate"
@@ -416,6 +428,55 @@ class Store:
         except Exception:
             self.conn.rollback()
             raise
+
+    def _mark_seen(self, event_key: str, received_at: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO fbs_seen (event_key, seen_at) VALUES (?, ?)
+            ON CONFLICT(event_key) DO UPDATE SET seen_at = MAX(seen_at, excluded.seen_at)
+            """,
+            (event_key, received_at),
+        )
+
+    def seen_at(self, event_key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT seen_at FROM fbs_seen WHERE event_key = ?", (event_key,)
+        ).fetchone()
+        return row["seen_at"] if row else None
+
+    def take_lease(self, account_id: str, posting_number: str, owner: str, now: str, until: str) -> bool:
+        """Одно отправление — один исполнитель. Просроченная аренда переходит новому."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT owner, expires_at FROM fbs_lease WHERE account_id = ? AND posting_number = ?",
+                (account_id, posting_number),
+            ).fetchone()
+            if row is not None and row["owner"] != owner and row["expires_at"] > now:
+                self.conn.rollback()
+                return False
+            self.conn.execute(
+                """
+                INSERT INTO fbs_lease (account_id, posting_number, owner, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id, posting_number) DO UPDATE SET
+                    owner = excluded.owner,
+                    expires_at = excluded.expires_at
+                """,
+                (account_id, posting_number, owner, until),
+            )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def drop_lease(self, account_id: str, posting_number: str, owner: str) -> None:
+        self.conn.execute(
+            "DELETE FROM fbs_lease WHERE account_id = ? AND posting_number = ? AND owner = ?",
+            (account_id, posting_number, owner),
+        )
+        self.conn.commit()
 
     def _upsert_posting(self, row: dict) -> None:
         self.conn.execute(
@@ -604,7 +665,17 @@ class Store:
         )
         self.conn.commit()
 
-    def add_alert(self, account_id: str, posting_number: str, code: str, message: str, now: str) -> int:
+    def add_alert(self, account_id: str, posting_number: str, code: str, message: str, now: str) -> int | None:
+        """None, если этот код по отправлению уже записан: опрос каждые 5 минут не спамит."""
+        seen = self.conn.execute(
+            """
+            SELECT 1 FROM fbs_alerts
+            WHERE account_id = ? AND posting_number = ? AND code = ?
+            """,
+            (account_id, posting_number, code),
+        ).fetchone()
+        if seen is not None:
+            return None
         cursor = self.conn.execute(
             """
             INSERT INTO fbs_alerts (account_id, posting_number, code, message, created_at, sent)

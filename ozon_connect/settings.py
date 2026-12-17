@@ -73,18 +73,30 @@ class Settings:
     pilot_write: bool = False
     pilot_account: str = ""
     pilot_posting: str = ""
+    pilot_topseller_paused: bool = False
     alert_telegram_token: str = ""
     alert_telegram_chat: str = ""
 
     @property
     def external_writes_allowed(self) -> bool:
-        """Пилот одного кабинета и одного отправления. Сухой прогон это закрывает."""
+        """Пилот одного кабинета и одного отправления. Сухой прогон это закрывает.
+
+        TopSeller по API не заблокировать: владелец подтверждает паузу его импорта
+        для кабинета на время пилота флагом OZON_PILOT_TOPSELLER_PAUSED=1.
+        """
         return bool(
             self.pilot_write
             and not self.dry_run
             and self.pilot_account
             and self.pilot_posting
+            and self.pilot_topseller_paused
         )
+
+    def secrets(self) -> tuple[str, ...]:
+        values = [self.moysklad_token, self.alert_telegram_token]
+        for account in self.accounts:
+            values.extend((account.api_key, account.client_id))
+        return tuple(value for value in values if value)
 
     def pilot_open(self, account_id: str, posting_number: str) -> bool:
         return (
@@ -114,6 +126,7 @@ def load_settings() -> Settings:
         pilot_write=_flag("OZON_PILOT_WRITE", "0"),
         pilot_account=os.environ.get("OZON_PILOT_ACCOUNT", "").strip(),
         pilot_posting=os.environ.get("OZON_PILOT_POSTING", "").strip(),
+        pilot_topseller_paused=_flag("OZON_PILOT_TOPSELLER_PAUSED", "0"),
         alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
         alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
     )

@@ -142,8 +142,12 @@ class MoySklad:
             self._stamps.append(time.monotonic())
 
     async def request(self, method: str, path: str, *, params: dict | None = None,
-                      json: Any = None) -> httpx.Response:
-        """Запрос с лимитами и повторами. 3xx не разворачиваются — их ждёт печать."""
+                      json: Any = None, retry: bool = True) -> httpx.Response:
+        """Запрос с лимитами и повторами. 3xx не разворачиваются — их ждёт печать.
+
+        retry=False: обрыв и 5xx не повторяются, документ мог уже создаться.
+        429 повторяется всегда: МойСклад отклоняет такой запрос до обработки.
+        """
         path = path if path.startswith("http") else path.lstrip("/")
         for attempt in range(self._retries):
             async with self._sem:
@@ -151,7 +155,7 @@ class MoySklad:
                 try:
                     r = await self._http.request(method, path, params=params, json=json)
                 except httpx.TransportError:
-                    if attempt == self._retries - 1:
+                    if not retry or attempt == self._retries - 1:
                         raise
                     await asyncio.sleep(2 ** attempt)
                     continue
@@ -159,7 +163,7 @@ class MoySklad:
                 wait_ms = int(r.headers.get("X-Lognex-Retry-After") or 1000)
                 await asyncio.sleep(max(wait_ms, 100) / 1000)
                 continue
-            if r.status_code >= 500 and attempt < self._retries - 1:
+            if r.status_code >= 500 and retry and attempt < self._retries - 1:
                 await asyncio.sleep(2 ** attempt)
                 continue
             if r.status_code == 404:
@@ -176,8 +180,8 @@ class MoySklad:
     async def put(self, path: str, body: dict) -> dict:
         return (await self.request("PUT", path, json=body)).json()
 
-    async def post(self, path: str, body: Any) -> dict:
-        return (await self.request("POST", path, json=body)).json()
+    async def post(self, path: str, body: Any, *, retry: bool = True) -> dict:
+        return (await self.request("POST", path, json=body, retry=retry)).json()
 
     async def iterate(self, path: str, *, limit: int = 100, **params) -> AsyncIterator[dict]:
         """Все строки выборки страницами по limit (с expand — не больше 100)."""

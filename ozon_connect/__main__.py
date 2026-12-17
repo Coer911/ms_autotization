@@ -6,6 +6,7 @@ import argparse
 import logging
 import sys
 
+from ozon_connect.alerts import install_redaction
 from ozon_connect.errors import OzonError
 from ozon_connect.server import serve
 from ozon_connect.settings import load_settings
@@ -39,6 +40,12 @@ def main(argv: list[str] | None = None) -> int:
         help="провести пилотное отправление в МойСклад; без пилота POST не вызывается",
     )
     apply_parser.add_argument("--account", default="")
+    audit_parser = sub.add_parser(
+        "fbs-ms-audit",
+        help="только GET: форматы ответов МойСклад и момент отгрузки TopSeller",
+    )
+    audit_parser.add_argument("--account", default="")
+    audit_parser.add_argument("--limit", type=int, default=40)
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
@@ -48,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
+    install_redaction(settings.secrets())
     if settings.fbo_enabled:
         log.warning("FBO включён, но этот выпуск его не исполняет и подписку Push не меняет")
     if settings.fbs_enabled and args.cmd != "serve":
@@ -62,8 +70,9 @@ def main(argv: list[str] | None = None) -> int:
 def _dispatch(settings, args) -> int:
     if args.cmd == "serve":
         log.info(
-            "старт dry_run=%s writes=blocked import=off accounts=%s",
+            "старт dry_run=%s writes=%s import=off accounts=%s",
             int(settings.dry_run),
+            "pilot" if settings.external_writes_allowed else "blocked",
             ",".join(account.id for account in settings.accounts) or "-",
         )
         serve(settings, host=args.host or settings.host)
@@ -97,6 +106,11 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.fbs_apply import run_apply
 
         print(run_apply(settings, account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-ms-audit":
+        from ozon_connect.fbs_apply import run_ms_audit
+
+        print(run_ms_audit(settings, account=args.account or None, limit=args.limit), end="")
         return 0
     if args.cmd == "fbs-compare":
         from ozon_connect.report import load_compare_file, run_compare

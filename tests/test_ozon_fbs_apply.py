@@ -1,15 +1,17 @@
-"""Исполнитель FBS. Сеть не используется: поддельный МойСклад."""
+"""Исполнитель FBS. Сеть не используется: поддельный МойСклад по формам docs/moysklad-api."""
 
 from __future__ import annotations
 
 import asyncio
+import io
+import logging
 from pathlib import Path
 
 import httpx
 
 from hub.moysklad.client import MoySklad
-from ozon_connect.alerts import send_alert
-from ozon_connect.fbs_apply import apply_posting
+from ozon_connect.alerts import RedactSecrets, install_redaction, send_alert
+from ozon_connect.fbs_apply import apply_posting, need_by_id
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_policy import CANCEL_STATE, DELIVERED_STATE, DELIVERING_STATE, NEW_STATE
 from ozon_connect.mapping import Link
@@ -19,6 +21,7 @@ from tests.fake_moysklad import FakeMoySklad, meta
 from tests.test_ozon_connect import _clear
 
 NOW = "2026-12-16T12:00:00Z"
+LATER = "2026-12-16T12:05:00Z"
 ORG = "11111111-1111-1111-1111-111111111111"
 PROJECT = "22222222-2222-2222-2222-222222222222"
 STORE_ID = "33333333-3333-3333-3333-333333333333"
@@ -30,6 +33,7 @@ NEW = "88888888-8888-8888-8888-888888888888"
 DELIVERING = "99999999-9999-9999-9999-999999999999"
 DELIVERED = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 CANCEL = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+CODE = "ozon-CCR-100-1-1"
 
 
 def _settings(path: Path) -> Settings:
@@ -54,7 +58,7 @@ def _settings(path: Path) -> Settings:
     )
 
 
-def _raw(number: str, status: str, quantity: int = 2, substatus: str = "") -> dict:
+def _raw(number: str, status: str, products: list[tuple[str, int]] | None = None, substatus: str = "") -> dict:
     return {
         "posting_number": number,
         "status": status,
@@ -62,76 +66,66 @@ def _raw(number: str, status: str, quantity: int = 2, substatus: str = "") -> di
         "in_process_at": "2026-12-01T10:00:00Z",
         "shipment_date": "2026-12-02T10:00:00Z",
         "delivery_method": {"warehouse_id": 10},
-        "products": [{
-            "offer_id": "ART-1",
-            "sku": 9,
-            "quantity": quantity,
-            "price": "100.50",
-            "currency_code": "RUB",
-        }],
+        "products": [
+            {"offer_id": offer, "sku": 9, "quantity": qty, "price": "100.50", "currency_code": "RUB"}
+            for offer, qty in (products or [("ART-1", 2)])
+        ],
     }
 
 
-def _prepare(tmp_path, fake: FakeMoySklad, number: str = "100-1-1", status: str = "awaiting_packaging", quantity: int = 2, substatus: str = ""):
+def _link(offer: str, verified: str = NOW) -> Link:
+    return Link(
+        offer_id=offer, ozon_product_id="1", ozon_skus=(),
+        ms_id=PRODUCT, ms_type="product", ms_article=offer,
+        status="matched", reason=None, candidates=(),
+        created_at=verified, last_verified_at=verified,
+    )
+
+
+def _prepare(tmp_path, fake, status="awaiting_packaging", products=None, substatus="", verified=NOW):
     path = tmp_path / "ozon.sqlite3"
     settings = _settings(path)
     store = Store(path)
     route = settings.accounts[0].route
-    row = seal("CCR", poll_row("CCR", _raw(number, status, quantity, substatus)), NOW, route)
-    assert store.record_fbs(row) == "inserted"
-    store.publish(
-        "CCR",
-        store.begin_run("CCR", NOW),
-        [Link(
-            offer_id="ART-1", ozon_product_id="1", ozon_skus=(),
-            ms_id=PRODUCT, ms_type="product", ms_article="ART-1",
-            status="matched", reason=None, candidates=(),
-            created_at=NOW, last_verified_at=NOW,
-        )],
-        [],
-        NOW,
-    )
-    names = (
-        (NEW, NEW_STATE),
-        (DELIVERING, DELIVERING_STATE),
-        (DELIVERED, DELIVERED_STATE),
-        (CANCEL, CANCEL_STATE),
-    )
+    _observe(store, settings, status, products, substatus, NOW)
+    store.publish("CCR", store.begin_run("CCR", NOW), [_link("ART-1", verified), _link("ART-2", verified)], [], NOW)
+    names = ((NEW, NEW_STATE), (DELIVERING, DELIVERING_STATE), (DELIVERED, DELIVERED_STATE), (CANCEL, CANCEL_STATE))
     for ident, name in names:
         fake.states["customerorder"].append({
             **meta("state", ident, "customerorder/metadata/states"),
             "id": ident, "name": name, "stateType": "Regular", "color": 1,
         })
+    rows = [
+        ("organization", route.organization, ORG),
+        ("project", route.project, PROJECT),
+        ("store", route.store, STORE_ID),
+        ("counterparty", route.counterparty, AGENT),
+        ("contract", route.contract, CONTRACT),
+        ("saleschannel", route.sales_channel, CHANNEL),
+        *[("customerorder_state", name, ident) for ident, name in names],
+    ]
     store.save_directory([
-        {"account_id": "CCR", "role": "organization", "name": route.organization, "uuid": ORG, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "project", "name": route.project, "uuid": PROJECT, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "store", "name": route.store, "uuid": STORE_ID, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "counterparty", "name": route.counterparty, "uuid": AGENT, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "contract", "name": route.contract, "uuid": CONTRACT, "status": "matched", "checked_at": NOW},
-        {"account_id": "CCR", "role": "saleschannel", "name": route.sales_channel, "uuid": CHANNEL, "status": "matched", "checked_at": NOW},
-        *[{"account_id": "CCR", "role": "customerorder_state", "name": name, "uuid": ident, "status": "matched", "checked_at": NOW} for ident, name in names],
+        {"account_id": "CCR", "role": role, "name": name, "uuid": ident, "status": "matched", "checked_at": NOW}
+        for role, name, ident in rows
     ])
     fake.free_stock[(PRODUCT, STORE_ID)] = 10
     return settings, store
 
 
-def _client(fake: FakeMoySklad) -> MoySklad:
-    return MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+def _observe(store, settings, status, products=None, substatus="", at=LATER):
+    row = seal("CCR", poll_row("CCR", _raw("100-1-1", status, products, substatus)), at, settings.accounts[0].route)
+    return store.record_fbs(row)
 
 
-def _posts(fake: FakeMoySklad, entity: str) -> int:
-    return sum(1 for method, path in fake.calls if method == "POST" and path == f"entity/{entity}")
-
-
-def _run(store, settings, fake, *, writes: bool, number: str = "100-1-1"):
-    posting = dict(store.posting("CCR", number))
-    ms = _client(fake)
+def _run(store, settings, fake, *, writes=True, now=NOW, retries=1, owner=None):
+    posting = dict(store.posting("CCR", "100-1-1"))
+    ms = MoySklad("test-token", transport=fake.transport(), retries=retries, rps=20)
 
     async def go():
         try:
             return await apply_posting(
-                store, settings, settings.accounts[0], posting, ms, NOW,
-                writes=writes, alert=send_alert,
+                store, settings, settings.accounts[0], posting, ms, now,
+                writes=writes, alert=send_alert, owner=owner,
             )
         finally:
             await ms.close()
@@ -139,61 +133,99 @@ def _run(store, settings, fake, *, writes: bool, number: str = "100-1-1"):
     return asyncio.run(go())
 
 
+def _posts(fake, entity):
+    return sum(1 for method, path in fake.calls if method == "POST" and path == f"entity/{entity}")
+
+
+def _only(fake, entity):
+    docs = list(fake.db[entity].values())
+    assert len(docs) == 1
+    return docs[0]
+
+
+def _alerts(store):
+    return [row["code"] for row in store.conn.execute("SELECT code FROM fbs_alerts ORDER BY id")]
+
+
 def test_closed_gate_does_not_post(tmp_path):
     fake = FakeMoySklad()
-    settings, store = _prepare(tmp_path, fake)
+    settings, store = _prepare(tmp_path, fake, status="delivered")
     try:
         result = _run(store, settings, fake, writes=False)
+        alerts = _alerts(store)
     finally:
         store.close()
-    assert result["phase"] == "blocked"
     assert result["detail"] == "create_order"
-    assert _posts(fake, "customerorder") == 0
-    assert _posts(fake, "demand") == 0
+    assert not any(method in {"POST", "PUT"} for method, _ in fake.calls)
+    assert alerts == []
 
 
 def test_delivered_reserves_then_ships_once(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
     try:
-        first = _run(store, settings, fake, writes=True)
-        second = _run(store, settings, fake, writes=True)
+        first = _run(store, settings, fake)
+        second = _run(store, settings, fake)
     finally:
         store.close()
-    assert first["phase"] == "done"
-    assert second["detail"] == DELIVERED_STATE
+    assert first["detail"] == second["detail"] == DELIVERED_STATE
     assert _posts(fake, "customerorder") == 1
     assert _posts(fake, "demand") == 1
-    order = next(iter(fake.db["customerorder"].values()))
-    demand = next(iter(fake.db["demand"].values()))
-    assert order["positions"][0]["reserve"] == 2
-    assert order["positions"][0]["price"] == 10050
-    assert order["externalCode"] == "ozon:CCR:100-1-1"
+    order, demand = _only(fake, "customerorder"), _only(fake, "demand")
+    assert fake.position_rows(order["id"])[0]["reserve"] == 2
+    assert fake.position_rows(order["id"])[0]["price"] == 10050
+    assert order["externalCode"] == CODE
+    assert order["contract"]["meta"]["href"].endswith(CONTRACT)
+    assert order["salesChannel"]["meta"]["href"].endswith(CHANNEL)
     assert demand["applicable"] is True
     assert demand["customerOrder"]["meta"]["href"].endswith(order["id"])
-    assert "reserve" not in demand["positions"][0]
+    assert "reserve" not in fake.position_rows(demand["id"])[0]
     assert order["state"]["name"] == DELIVERED_STATE
-    assert demand.get("state") is None
 
 
-def test_demand_failure_resumes_without_second_order(tmp_path):
+def test_awaiting_deliver_is_not_a_shipment(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="awaiting_deliver")
+    try:
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["detail"] == "order_only"
+    assert fake.db["demand"] == {}
+    assert _only(fake, "customerorder")["state"]["name"] == NEW_STATE
+
+
+def test_order_created_but_answer_lost_is_found_by_external_code(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivering")
+    fake.drop_after_create["customerorder"] = 1
+    fake.drop_after_create["demand"] = 1
+    try:
+        result = _run(store, settings, fake, retries=3)
+    finally:
+        store.close()
+    assert result["detail"] == DELIVERING_STATE
+    assert _posts(fake, "customerorder") == 1
+    assert _posts(fake, "demand") == 1
+    assert _only(fake, "customerorder")["state"]["name"] == DELIVERING_STATE
+    _only(fake, "demand")
+
+
+def test_uncertain_post_is_searched_before_next_post(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivering")
     fake.fail_posts["demand"] = 1
     try:
-        failed = _run(store, settings, fake, writes=True)
-        assert failed["phase"] == "failed"
-        assert len(fake.db["customerorder"]) == 1
-        assert fake.db["demand"] == {}
-        saved = store.apply_row("CCR", "100-1-1")
-        assert saved["ms_order_id"]
-        resumed = _run(store, settings, fake, writes=True)
+        failed = _run(store, settings, fake, retries=3)
+        assert failed["phase"] == "uncertain"
+        assert _posts(fake, "demand") == 1
+        assert store.apply_row("CCR", "100-1-1")["ms_order_id"]
+        resumed = _run(store, settings, fake)
     finally:
         store.close()
-    assert resumed["phase"] == "done"
-    assert len(fake.db["customerorder"]) == 1
+    assert resumed["detail"] == DELIVERING_STATE
+    assert _posts(fake, "customerorder") == 1
     assert len(fake.db["demand"]) == 1
-    assert next(iter(fake.db["customerorder"].values()))["state"]["name"] == DELIVERING_STATE
 
 
 def test_existing_topseller_order_is_not_touched(tmp_path):
@@ -201,48 +233,108 @@ def test_existing_topseller_order_is_not_touched(tmp_path):
     settings, store = _prepare(tmp_path, fake, status="delivered")
     fake.add_order("100-1-1")
     try:
-        result = _run(store, settings, fake, writes=True)
+        result = _run(store, settings, fake)
     finally:
         store.close()
     assert result["detail"] == "topseller_exists"
-    assert _posts(fake, "customerorder") == 0
-    assert _posts(fake, "demand") == 0
+    assert not any(method in {"POST", "PUT"} for method, _ in fake.calls)
 
 
-def test_short_stock_keeps_order_without_shipment(tmp_path):
+def test_topseller_race_releases_our_reserve(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
-    fake.free_stock[(PRODUCT, STORE_ID)] = 0
+
+    def topseller(type_, doc):
+        if type_ == "customerorder" and doc["externalCode"] == CODE:
+            fake.add_order("100-1-1")
+
+    fake.after_create.append(topseller)
     try:
-        result = _run(store, settings, fake, writes=True)
-        alerts = list(store.conn.execute("SELECT code, sent FROM fbs_alerts"))
+        result = _run(store, settings, fake)
+        alerts = _alerts(store)
     finally:
         store.close()
-    assert result["detail"] == "stock_short"
-    order = next(iter(fake.db["customerorder"].values()))
-    assert order["positions"][0]["reserve"] == 0
+    ours = next(doc for doc in fake.db["customerorder"].values() if doc["externalCode"] == CODE)
+    assert result["detail"] == "topseller_race"
+    assert fake.position_rows(ours["id"])[0]["reserve"] == 0
     assert fake.db["demand"] == {}
-    assert alerts[0]["code"] == "STOCK"
-    assert alerts[0]["sent"] == 0
+    assert "TOPSELLER" in alerts
+
+
+def test_stock_is_checked_per_product_not_per_line(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered", products=[("ART-1", 1), ("ART-2", 1)])
+    fake.free_stock[(PRODUCT, STORE_ID)] = 1
+    try:
+        result = _run(store, settings, fake)
+        alerts = _alerts(store)
+    finally:
+        store.close()
+    order = _only(fake, "customerorder")
+    assert need_by_id([{"ms_id": "x", "quantity": 1}, {"ms_id": "x", "quantity": 1}]) == {"x": 2}
+    assert result["detail"] == "stock_short"
+    assert [row["reserve"] for row in fake.position_rows(order["id"])] == [0, 0]
+    assert fake.db["demand"] == {}
+    assert alerts == ["STOCK"]
+
+
+def test_stale_snapshot_and_mapping_block_writes(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    try:
+        stale = _run(store, settings, fake, now="2026-12-16T12:20:00Z")
+        assert stale["detail"] == "snapshot_stale"
+    finally:
+        store.close()
+    fake2 = FakeMoySklad()
+    settings2, store2 = _prepare(tmp_path / "b", fake2, status="delivered", verified="2026-12-14T12:00:00Z")
+    try:
+        old_map = _run(store2, settings2, fake2)
+    finally:
+        store2.close()
+    assert old_map["detail"] == "mapping_stale"
+    assert fake.calls == [] and fake2.calls == []
+
+
+def test_second_worker_gets_busy(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    try:
+        assert store.take_lease("CCR", "100-1-1", "other", NOW, "2026-12-16T12:10:00Z")
+        busy = _run(store, settings, fake, owner="me")
+        store.drop_lease("CCR", "100-1-1", "other")
+        done = _run(store, settings, fake, owner="me")
+    finally:
+        store.close()
+    assert busy["phase"] == "busy"
+    assert done["phase"] == "done"
+    assert _posts(fake, "customerorder") == 1
+
+
+def test_expired_lease_is_taken_over(tmp_path):
+    store = Store(tmp_path / "ozon.sqlite3")
+    try:
+        assert store.take_lease("CCR", "1", "a", NOW, "2026-12-16T12:10:00Z")
+        assert not store.take_lease("CCR", "1", "b", "2026-12-16T12:05:00Z", "2026-12-16T12:15:00Z")
+        assert store.take_lease("CCR", "1", "b", "2026-12-16T12:11:00Z", "2026-12-16T12:21:00Z")
+    finally:
+        store.close()
 
 
 def test_cancel_before_shipment_clears_reserve(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake)
     try:
-        _run(store, settings, fake, writes=True)
-        later = seal(
-            "CCR", poll_row("CCR", _raw("100-1-1", "cancelled")), "2026-12-16T13:00:00Z",
-            settings.accounts[0].route,
-        )
-        assert store.record_fbs(later) == "inserted"
-        result = _run(store, settings, fake, writes=True)
+        _run(store, settings, fake)
+        assert _observe(store, settings, "cancelled") == "inserted"
+        result = _run(store, settings, fake, now=LATER)
+        again = _run(store, settings, fake, now=LATER)
     finally:
         store.close()
-    order = next(iter(fake.db["customerorder"].values()))
-    assert result["detail"] == "cancelled"
+    order = _only(fake, "customerorder")
+    assert result["detail"] == again["detail"] == "cancelled"
     assert order["state"]["name"] == CANCEL_STATE
-    assert order["positions"][0]["reserve"] == 0
+    assert fake.position_rows(order["id"])[0]["reserve"] == 0
     assert fake.db["demand"] == {}
 
 
@@ -250,89 +342,145 @@ def test_cancel_after_shipment_does_not_undo_stock(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
     try:
-        _run(store, settings, fake, writes=True)
-        later = seal(
-            "CCR", poll_row("CCR", _raw("100-1-1", "cancelled")), "2026-12-16T13:00:00Z",
-            settings.accounts[0].route,
-        )
-        assert store.record_fbs(later) == "inserted"
-        result = _run(store, settings, fake, writes=True)
+        _run(store, settings, fake)
+        assert _observe(store, settings, "cancelled") == "inserted"
+        result = _run(store, settings, fake, now=LATER)
     finally:
         store.close()
     assert result["detail"] == "cancel_after_ship"
-    assert next(iter(fake.db["demand"].values()))["applicable"] is True
+    assert _only(fake, "demand")["applicable"] is True
     assert not any(method == "PUT" and path.startswith("entity/demand") for method, path in fake.calls)
-
-
-def test_return_and_loss_do_not_create_documents(tmp_path):
-    fake = FakeMoySklad()
-    settings, store = _prepare(tmp_path, fake, substatus="posting_returned_to_warehouse")
-    try:
-        returned = _run(store, settings, fake, writes=True)
-        store.conn.execute(
-            "UPDATE fbs_postings SET outcome = 'loss', status = '' WHERE posting_number = '100-1-1'"
-        )
-        store.conn.commit()
-        lost = _run(store, settings, fake, writes=True)
-    finally:
-        store.close()
-    assert returned["detail"] == "return"
-    assert lost["detail"] == "loss"
-    assert _posts(fake, "customerorder") == 0
-    assert not any("salesreturn" in path for _, path in fake.calls)
-
-
-def test_partial_after_shipment_does_not_change_demand(tmp_path):
-    fake = FakeMoySklad()
-    settings, store = _prepare(tmp_path, fake, status="delivered", quantity=2)
-    try:
-        _run(store, settings, fake, writes=True)
-        later = seal(
-            "CCR", poll_row("CCR", _raw("100-1-1", "delivered", quantity=1)),
-            "2026-12-16T13:00:00Z", settings.accounts[0].route,
-        )
-        assert store.record_fbs(later) == "inserted"
-        result = _run(store, settings, fake, writes=True)
-    finally:
-        store.close()
-    assert result["detail"] == "partial_after_ship"
-    assert next(iter(fake.db["demand"].values()))["positions"][0]["quantity"] == 2
 
 
 def test_partial_before_shipment_updates_reserve(tmp_path):
     fake = FakeMoySklad()
-    settings, store = _prepare(tmp_path, fake, quantity=2)
+    settings, store = _prepare(tmp_path, fake, products=[("ART-1", 2)])
     try:
-        _run(store, settings, fake, writes=True)
-        later = seal(
-            "CCR", poll_row("CCR", _raw("100-1-1", "awaiting_packaging", quantity=1)),
-            "2026-12-16T13:00:00Z", settings.accounts[0].route,
-        )
-        assert store.record_fbs(later) == "inserted"
-        result = _run(store, settings, fake, writes=True)
+        _run(store, settings, fake)
+        assert _observe(store, settings, "awaiting_packaging", [("ART-1", 1)]) == "inserted"
+        result = _run(store, settings, fake, now=LATER)
     finally:
         store.close()
-    order = next(iter(fake.db["customerorder"].values()))
+    order = _only(fake, "customerorder")
     assert result["detail"] == "order_only"
-    assert order["positions"][0]["quantity"] == 1
-    assert order["positions"][0]["reserve"] == 1
-    assert len(fake.db["customerorder"]) == 1
+    assert fake.position_rows(order["id"])[0]["quantity"] == 1
+    assert fake.position_rows(order["id"])[0]["reserve"] == 1
 
 
-def test_pilot_flags_and_telegram(tmp_path, monkeypatch):
+def test_partial_after_shipment_does_not_change_demand(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered", products=[("ART-1", 2)])
+    try:
+        _run(store, settings, fake)
+        assert _observe(store, settings, "delivered", [("ART-1", 1)]) == "inserted"
+        result = _run(store, settings, fake, now=LATER)
+    finally:
+        store.close()
+    assert result["detail"] == "demand_mismatch:quantity"
+    assert fake.position_rows(_only(fake, "demand")["id"])[0]["quantity"] == 2
+
+
+def test_existing_demand_must_be_applicable_and_linked(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    try:
+        _run(store, settings, fake)
+        demand = _only(fake, "demand")
+        demand["applicable"] = False
+        draft = _run(store, settings, fake)
+        demand["applicable"] = True
+        demand["customerOrder"] = meta("customerorder", "cccccccc-cccc-cccc-cccc-cccccccccccc")
+        wrong = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert draft["detail"] == "demand_mismatch:not_applicable"
+    assert wrong["detail"] == "demand_mismatch:wrong_order"
+    assert _posts(fake, "demand") == 1
+
+
+def test_our_order_with_other_project_is_held(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        _run(store, settings, fake)
+        _only(fake, "customerorder")["project"] = meta("project", "dddddddd-dddd-dddd-dddd-dddddddddddd")
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["detail"] == "order_mismatch:project"
+
+
+def test_loss_comment_keeps_staff_text_and_is_not_repeated(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        _run(store, settings, fake)
+        order = _only(fake, "customerorder")
+        order["description"] = "Звонить до 17:00"
+        store.conn.execute("UPDATE fbs_postings SET outcome = 'loss' WHERE posting_number = '100-1-1'")
+        store.conn.commit()
+        first = _run(store, settings, fake)
+        second = _run(store, settings, fake)
+    finally:
+        store.close()
+    text = order["description"]
+    assert first["detail"] == second["detail"] == "loss_commented"
+    assert text.startswith("Звонить до 17:00\n")
+    assert text.count("товар потерян") == 1
+    assert fake.db["demand"] == {}
+
+
+def test_return_does_not_create_documents(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, substatus="posting_returned_to_warehouse")
+    try:
+        returned = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert returned["detail"] == "return"
+    assert _posts(fake, "customerorder") == 0
+    assert not any("salesreturn" in path for _, path in fake.calls)
+
+
+def test_post_is_not_retried_blindly_but_get_is():
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        raise httpx.ReadError("обрыв")
+
+    async def go():
+        ms = MoySklad("t", transport=httpx.MockTransport(handler), retries=2, rps=20)
+        try:
+            try:
+                await ms.post("entity/customerorder", {}, retry=False)
+            except httpx.ReadError:
+                pass
+        finally:
+            await ms.close()
+
+    asyncio.run(go())
+    assert calls == ["POST"]
+
+
+def test_pilot_needs_topseller_pause(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("OZON_DRY_RUN", "0")
     monkeypatch.setenv("OZON_PILOT_WRITE", "1")
     monkeypatch.setenv("OZON_PILOT_ACCOUNT", "CCR")
     monkeypatch.setenv("OZON_PILOT_POSTING", "100-1-1")
+    assert load_settings().external_writes_allowed is False
+    monkeypatch.setenv("OZON_PILOT_TOPSELLER_PAUSED", "1")
     settings = load_settings()
-    assert settings.external_writes_allowed is True
     assert settings.pilot_open("CCR", "100-1-1") is True
     assert settings.pilot_open("CCR", "100-1-2") is False
     monkeypatch.setenv("OZON_DRY_RUN", "1")
     assert load_settings().external_writes_allowed is False
 
-    sent = {}
+
+def test_telegram_alert_is_sent_once_without_secrets(tmp_path, monkeypatch):
+    _clear(monkeypatch)
+    sent = []
 
     class Dummy:
         def __init__(self, *args, **kwargs):
@@ -345,21 +493,42 @@ def test_pilot_flags_and_telegram(tmp_path, monkeypatch):
             return None
 
         async def post(self, url, json):
-            sent["url"] = url
-            sent["text"] = json["text"]
+            sent.append(json["text"])
             return httpx.Response(200, json={"ok": True})
 
     monkeypatch.setattr(httpx, "AsyncClient", Dummy)
-    monkeypatch.setenv("OZON_ALERT_TELEGRAM_TOKEN", "test-telegram-token")
+    monkeypatch.setenv("OZON_ALERT_TELEGRAM_TOKEN", "tg-secret-token")
     monkeypatch.setenv("OZON_ALERT_TELEGRAM_CHAT", "1")
-    alert_settings = load_settings()
+    monkeypatch.setenv("OZON_MOYSKLAD_TOKEN", "ms-secret-token")
+    settings = load_settings()
     store = Store(tmp_path / "ozon.sqlite3")
     try:
-        asyncio.run(send_alert(store, alert_settings, "CCR", "100-1-1", "STOCK", "не хватает", NOW))
-        row = store.conn.execute("SELECT sent, message FROM fbs_alerts").fetchone()
+        for _ in range(2):
+            asyncio.run(send_alert(store, settings, "CCR", "1", "STOCK", "ключ ms-secret-token", NOW))
+        rows = list(store.conn.execute("SELECT sent FROM fbs_alerts"))
     finally:
         store.close()
-    assert row["sent"] == 1
-    assert "test-telegram-token" not in row["message"]
-    assert "test-telegram-token" not in sent["text"]
-    assert sent["url"].endswith("/sendMessage")
+    assert len(sent) == 1 and len(rows) == 1 and rows[0]["sent"] == 1
+    assert "ms-secret-token" not in sent[0] and "tg-secret-token" not in sent[0]
+
+
+def test_logs_and_tracebacks_are_redacted():
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.addFilter(RedactSecrets(("ms-secret-token", "tg-secret-token")))
+    logger = logging.getLogger("ozon_connect.test_redact")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.warning("url https://api.telegram.org/bottg-secret-token/sendMessage")
+        try:
+            raise RuntimeError("Bearer ms-secret-token")
+        except RuntimeError:
+            logger.exception("сбой")
+    finally:
+        logger.removeHandler(handler)
+    text = stream.getvalue()
+    assert "secret-token" not in text
+    assert "RuntimeError" in text
+    install_redaction(())
+    assert logging.getLogger("httpx").level == logging.WARNING
