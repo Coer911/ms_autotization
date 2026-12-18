@@ -2,7 +2,7 @@
 
 Команда смотрит снимок очереди, карту артикулов и справочник UUID.
 Маршрут пересчитывается из текущих настроек: route_ready в снимке может устареть.
-Запись наружу по-прежнему закрыта (Settings.external_writes_allowed=False).
+Команда план только читает снимок. POST делает fbs-apply, и только у открытого пилота.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from collections import Counter
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import resolve_route
+from ozon_connect.fbs_policy import DELIVERED_STATE
 from ozon_connect.settings import Route
 from ozon_connect.store import Store
 
@@ -142,7 +143,10 @@ def _directory_gaps(resolved: dict, directory: dict) -> list[str]:
             gaps.append(f"directory_{role}_unchecked")
         elif row["status"] != "matched" or not row["uuid"]:
             gaps.append(f"directory_{role}_{row['status']}")
-    state_rows = [row for (role, _name), row in directory.items() if role == "customerorder_state"]
+    state_rows = [
+        row for (role, name), row in directory.items()
+        if role == "customerorder_state" and name == DELIVERED_STATE
+    ]
     if not state_rows:
         gaps.append("directory_delivered_unchecked")
     elif any(row["status"] != "matched" or not row["uuid"] for row in state_rows):
@@ -171,6 +175,7 @@ def _lines(store: Store, account_id: str, event_key: str, mappings: dict) -> tup
             continue
         offer_id = item.get("offer_id") if isinstance(item.get("offer_id"), str) else ""
         quantity = item.get("quantity")
+        price = item.get("price") if isinstance(item.get("price"), str) else ""
         link = mappings.get(offer_id) if offer_id else None
         status = link.status if link is not None else ("empty_offer_id" if not offer_id else "unmapped")
         ms_id = link.ms_id if link is not None and link.status == "matched" else None
@@ -178,9 +183,11 @@ def _lines(store: Store, account_id: str, event_key: str, mappings: dict) -> tup
             "offer_id": offer_id,
             "sku": item.get("sku") if isinstance(item.get("sku"), str) else "",
             "quantity": quantity if isinstance(quantity, int) else None,
+            "price": price,
             "mapping_status": status,
             "ms_id": ms_id,
             "ms_type": link.ms_type if link is not None and link.status == "matched" else None,
+            "verified_at": link.last_verified_at if link is not None else "",
         })
         if not offer_id:
             blockers.append("line_empty_offer_id")
@@ -190,6 +197,8 @@ def _lines(store: Store, account_id: str, event_key: str, mappings: dict) -> tup
             blockers.append(f"mapping_{link.status}:{offer_id}")
         if not isinstance(quantity, int) or quantity < 1:
             blockers.append(f"bad_qty:{offer_id or '-'}")
+        if not price:
+            blockers.append(f"bad_price:{offer_id or '-'}")
     return rows, blockers
 
 

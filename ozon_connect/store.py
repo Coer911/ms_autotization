@@ -138,6 +138,36 @@ CREATE TABLE IF NOT EXISTS fbs_poll_watermark (
     covered_until TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fbs_apply (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    phase TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    ms_order_id TEXT NOT NULL DEFAULT '',
+    ms_demand_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, posting_number)
+);
+CREATE TABLE IF NOT EXISTS fbs_seen (
+    event_key TEXT PRIMARY KEY COLLATE BINARY,
+    seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fbs_lease (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    owner TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, posting_number)
+);
+CREATE TABLE IF NOT EXISTS fbs_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    code TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS ms_directory (
     account_id TEXT NOT NULL COLLATE BINARY,
     role TEXT NOT NULL,
@@ -146,7 +176,10 @@ CREATE TABLE IF NOT EXISTS ms_directory (
     status TEXT NOT NULL,
     checked_at TEXT NOT NULL,
     PRIMARY KEY (account_id, role, name),
-    CHECK (role IN ('organization', 'project', 'store', 'customerorder_state')),
+    CHECK (role IN (
+        'organization', 'project', 'store', 'customerorder_state',
+        'counterparty', 'contract', 'saleschannel'
+    )),
     CHECK (status IN ('matched', 'missing', 'ambiguous'))
 );
 """
@@ -154,6 +187,38 @@ CREATE TABLE IF NOT EXISTS ms_directory (
 
 _OZON_UID = 10001
 _OZON_GID = 10001
+
+
+def _widen_directory(conn: sqlite3.Connection) -> None:
+    """Старые базы не пускали контрагента, договор и канал продаж в ms_directory."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ms_directory'"
+    ).fetchone()
+    if row is None or "counterparty" in (row[0] or ""):
+        return
+    conn.executescript(
+        """
+        DROP TABLE IF EXISTS ms_directory_new;
+        CREATE TABLE ms_directory_new (
+            account_id TEXT NOT NULL COLLATE BINARY,
+            role TEXT NOT NULL,
+            name TEXT NOT NULL COLLATE BINARY,
+            uuid TEXT NOT NULL,
+            status TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            PRIMARY KEY (account_id, role, name),
+            CHECK (role IN (
+                'organization', 'project', 'store', 'customerorder_state',
+                'counterparty', 'contract', 'saleschannel'
+            )),
+            CHECK (status IN ('matched', 'missing', 'ambiguous'))
+        );
+        INSERT INTO ms_directory_new (account_id, role, name, uuid, status, checked_at)
+            SELECT account_id, role, name, uuid, status, checked_at FROM ms_directory;
+        DROP TABLE ms_directory;
+        ALTER TABLE ms_directory_new RENAME TO ms_directory;
+        """
+    )
 
 
 def own_db_files(path: Path) -> None:
@@ -186,6 +251,7 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_SCHEMA)
+        _widen_directory(self.conn)
         self.conn.executemany(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
             ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory")),
@@ -316,6 +382,7 @@ class Store:
                     row["source"], row["received_at"],
                 ),
             )
+            self._mark_seen(row["event_key"], row["received_at"])
             if cursor.rowcount == 0:
                 self.conn.commit()
                 return "duplicate"
@@ -362,6 +429,55 @@ class Store:
         except Exception:
             self.conn.rollback()
             raise
+
+    def _mark_seen(self, event_key: str, received_at: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO fbs_seen (event_key, seen_at) VALUES (?, ?)
+            ON CONFLICT(event_key) DO UPDATE SET seen_at = MAX(seen_at, excluded.seen_at)
+            """,
+            (event_key, received_at),
+        )
+
+    def seen_at(self, event_key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT seen_at FROM fbs_seen WHERE event_key = ?", (event_key,)
+        ).fetchone()
+        return row["seen_at"] if row else None
+
+    def take_lease(self, account_id: str, posting_number: str, owner: str, now: str, until: str) -> bool:
+        """Одно отправление — один исполнитель. Просроченная аренда переходит новому."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT owner, expires_at FROM fbs_lease WHERE account_id = ? AND posting_number = ?",
+                (account_id, posting_number),
+            ).fetchone()
+            if row is not None and row["owner"] != owner and row["expires_at"] > now:
+                self.conn.rollback()
+                return False
+            self.conn.execute(
+                """
+                INSERT INTO fbs_lease (account_id, posting_number, owner, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id, posting_number) DO UPDATE SET
+                    owner = excluded.owner,
+                    expires_at = excluded.expires_at
+                """,
+                (account_id, posting_number, owner, until),
+            )
+            self.conn.commit()
+            return True
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def drop_lease(self, account_id: str, posting_number: str, owner: str) -> None:
+        self.conn.execute(
+            "DELETE FROM fbs_lease WHERE account_id = ? AND posting_number = ? AND owner = ?",
+            (account_id, posting_number, owner),
+        )
+        self.conn.commit()
 
     def _upsert_posting(self, row: dict) -> None:
         self.conn.execute(
@@ -513,6 +629,68 @@ class Store:
         except Exception:
             self.conn.rollback()
             raise
+
+    def apply_row(self, account_id: str, posting_number: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM fbs_apply WHERE account_id = ? AND posting_number = ?",
+            (account_id, posting_number),
+        ).fetchone()
+
+    def save_apply(
+        self,
+        account_id: str,
+        posting_number: str,
+        phase: str,
+        detail: str,
+        now: str,
+        *,
+        ms_order_id: str = "",
+        ms_demand_id: str = "",
+    ) -> None:
+        current = self.apply_row(account_id, posting_number)
+        order_id = ms_order_id or (current["ms_order_id"] if current else "")
+        demand_id = ms_demand_id or (current["ms_demand_id"] if current else "")
+        self.conn.execute(
+            """
+            INSERT INTO fbs_apply (
+                account_id, posting_number, phase, detail, ms_order_id, ms_demand_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(account_id, posting_number) DO UPDATE SET
+                phase = excluded.phase,
+                detail = excluded.detail,
+                ms_order_id = excluded.ms_order_id,
+                ms_demand_id = excluded.ms_demand_id,
+                updated_at = excluded.updated_at
+            """,
+            (account_id, posting_number, phase, detail, order_id, demand_id, now),
+        )
+        self.conn.commit()
+
+    def add_alert(self, account_id: str, posting_number: str, code: str, message: str, now: str) -> int | None:
+        """None, если этот код по отправлению уже доставлен. Неотправленный — тот же id для повтора."""
+        seen = self.conn.execute(
+            """
+            SELECT id, sent FROM fbs_alerts
+            WHERE account_id = ? AND posting_number = ? AND code = ?
+            ORDER BY id LIMIT 1
+            """,
+            (account_id, posting_number, code),
+        ).fetchone()
+        if seen is not None:
+            return None if seen["sent"] else seen["id"]
+        cursor = self.conn.execute(
+            """
+            INSERT INTO fbs_alerts (account_id, posting_number, code, message, created_at, sent)
+            VALUES (?, ?, ?, ?, ?, 0)
+            """,
+            (account_id, posting_number, code, message, now),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def mark_alert_sent(self, alert_id: int) -> None:
+        self.conn.execute("UPDATE fbs_alerts SET sent = 1 WHERE id = ?", (alert_id,))
+        self.conn.commit()
 
     def directory(self, account_id: str | None = None) -> list[sqlite3.Row]:
         if account_id is None:

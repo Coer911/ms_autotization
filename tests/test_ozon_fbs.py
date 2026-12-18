@@ -174,8 +174,8 @@ def test_duplicate_restart_stale_and_two_accounts(tmp_path):
     picked = again.record_fbs(_keep(
         "CCR", _posting("100", "driver_pickup"), "2026-12-06T00:00:00Z", route,
     ))
-    assert picked == "inserted"
-    assert again.posting("CCR", "100")["status"] == "driver_pickup"
+    assert picked == "note"
+    assert again.posting("CCR", "100")["outcome"] == "loss"
     assert any(row["loss_comment"] for row in again.fbs_history("CCR"))
     again.close()
     with pytest.raises(OzonError) as caught:

@@ -75,6 +75,9 @@ automations:
     hours_field: ""                  # доп. поле заказа; пусто — «Часы приёмки» не пишем
     phone_field: ""                  # доп. поле телефона на заказе; пусто — городской, затем контакт
     notify_chats: []                 # поздний заказ; пусто — только запись в журнале
+    exclude_projects:                # заказы Ozon в лист сборки не попадают
+      - "OZON FBS CCR"
+      - "OZON FBS RUBY"
 
   logistics_publish:
     enabled: true

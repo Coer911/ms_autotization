@@ -6,7 +6,7 @@ import asyncio
 import re
 from datetime import datetime
 
-from ozon_connect.fbs_policy import DELIVERED_STATE
+from ozon_connect.fbs_policy import ORDER_STATES
 
 _UUID = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -48,7 +48,8 @@ async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
     rows: list[dict] = []
     meta = await ms.metadata("customerorder")
     states = meta.get("states") if isinstance(meta, dict) else None
-    state_uuid, state_status = match_named(states if isinstance(states, list) else [], DELIVERED_STATE)
+    state_list = states if isinstance(states, list) else []
+    state_matches = {name: match_named(state_list, name) for name in ORDER_STATES}
     for account in accounts:
         names = {
             "organization": [account.route.organization],
@@ -63,7 +64,17 @@ async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
                 seen.add(name)
                 uuid, status = match_named(await _named(ms, path, name), name)
                 rows.append(_row(account.id, role, name, uuid, status, checked_at))
-        rows.append(_row(account.id, "customerorder_state", DELIVERED_STATE, state_uuid, state_status, checked_at))
+        for name, (state_uuid, state_status) in state_matches.items():
+            rows.append(_row(account.id, "customerorder_state", name, state_uuid, state_status, checked_at))
+        for role, path, label in (
+            ("counterparty", "entity/counterparty", account.route.counterparty),
+            ("contract", "entity/contract", account.route.contract),
+            ("saleschannel", "entity/saleschannel", account.route.sales_channel),
+        ):
+            if not label:
+                continue
+            uuid, status = match_named(await _named(ms, path, label), label)
+            rows.append(_row(account.id, role, label, uuid, status, checked_at))
     return rows
 
 

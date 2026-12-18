@@ -11,6 +11,7 @@ from openpyxl import load_workbook
 
 from hub.automations import ConfigError, build, event_types
 from hub.automations.logistics_sheet import (
+    LogisticsSheet,
     _day_key,
     delivery_address,
     file_name,
@@ -701,6 +702,40 @@ async def test_missing_base_fails_and_retries_without_file(fake, make_hub):
     out = await _publish(hub)
     assert out[0].status == "failed" and "нет файла" in out[0].detail
     assert hub.channels.disk.uploads == 0
+
+
+def test_ozon_project_is_not_a_route_sheet_order():
+    sheet = LogisticsSheet("logistics_sheet", {})
+    order = Order.from_api({
+        "id": "1",
+        "name": "100-1-1",
+        "state": {"name": TARGET},
+        "project": {"name": "OZON FBS CCR"},
+    })
+    event = Event(entity="customerorder", entity_id="1", action="CREATE", source="test")
+    assert asyncio.run(sheet.wants(order, event)) is False
+
+
+def test_reconcile_skips_ozon_project():
+    from types import SimpleNamespace
+
+    asked = []
+
+    async def listing(type_, **params):
+        asked.append(params.get("expand", ""))
+        project = {"meta": {"type": "project"}}
+        if "project" in params.get("expand", "").split(","):
+            project["name"] = "OZON FBS RUBY"
+        yield {"id": "1", "name": "100-1-1", "state": {"name": TARGET}, "project": project}
+
+    async def must_not_run(*args, **kwargs):
+        raise AssertionError("заказ Ozon попал в сверку листа")
+
+    sheet = LogisticsSheet("logistics_sheet", {})
+    sheet.run = must_not_run
+    ctx = SimpleNamespace(ms=SimpleNamespace(list=listing), storage=None, event=None)
+    assert asyncio.run(sheet.reconcile(ctx)) == 0
+    assert asked == ["agent,state,project"]
 
 
 def test_base_match_rules():

@@ -13,6 +13,11 @@ from ozon_connect.errors import OzonError
 # FBO выключен. Для него назван «ВЫПОЛНЕН / FBO»: в видимом списке этой строки нет,
 # у соседних статусов кириллическое «ФБО». Пока FBO выключен, имя в сверку не входит.
 DELIVERED_STATE = "ДОСТАВЛЕН / ОЗОН"
+NEW_STATE = "НОВЫЙ ОЗОН / ФБС /"
+DELIVERING_STATE = "ДОСТАВЛЯЕТСЯ / ОЗОН"
+CANCEL_STATE = "ОТМЕНЕН"
+ORDER_STATES = (NEW_STATE, DELIVERING_STATE, DELIVERED_STATE, CANCEL_STATE)
+OURS = "ozon"
 LOSS_COMMENT = (
     "Ozon {posting}: товар потерян. На остаток не возвращать. "
     "Прежний комментарий сотрудника не затирать."
@@ -77,6 +82,9 @@ def placement(current: dict | None, new: dict) -> str:
         return "current" if current is None else "note"
     if current is None:
         return "current"
+    if current.get("outcome") == "loss":
+        # Потерю подтвердил сотрудник. Снимок Ozon её не снимает: в FBS такого статуса нет.
+        return "note"
     if new.get("order_at", "") < current.get("order_at", ""):
         return "stale"
     if new.get("order_at", "") == current.get("order_at", ""):

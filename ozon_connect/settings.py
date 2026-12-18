@@ -43,6 +43,8 @@ class Route:
     store: str = ""
     warehouse_stores: tuple[tuple[str, str], ...] = ()
     counterparty: str = ""
+    contract: str = ""
+    sales_channel: str = ""
 
     @property
     def ready(self) -> bool:
@@ -68,11 +70,40 @@ class Settings:
     accounts: tuple[Account, ...]
     port: int
     host: str = "0.0.0.0"
+    pilot_write: bool = False
+    pilot_account: str = ""
+    pilot_posting: str = ""
+    pilot_topseller_paused: bool = False
+    alert_telegram_token: str = ""
+    alert_telegram_chat: str = ""
 
     @property
     def external_writes_allowed(self) -> bool:
-        # Первый выпуск не умеет писать наружу, даже если OZON_DRY_RUN=0.
-        return False
+        """Пилот одного кабинета и одного отправления. Сухой прогон это закрывает.
+
+        TopSeller по API не заблокировать: владелец подтверждает паузу его импорта
+        для кабинета на время пилота флагом OZON_PILOT_TOPSELLER_PAUSED=1.
+        """
+        return bool(
+            self.pilot_write
+            and not self.dry_run
+            and self.pilot_account
+            and self.pilot_posting
+            and self.pilot_topseller_paused
+        )
+
+    def secrets(self) -> tuple[str, ...]:
+        values = [self.moysklad_token, self.alert_telegram_token]
+        for account in self.accounts:
+            values.extend((account.api_key, account.client_id))
+        return tuple(value for value in values if value)
+
+    def pilot_open(self, account_id: str, posting_number: str) -> bool:
+        return (
+            self.external_writes_allowed
+            and account_id == self.pilot_account
+            and posting_number == self.pilot_posting
+        )
 
 
 def load_settings() -> Settings:
@@ -92,6 +123,12 @@ def load_settings() -> Settings:
         moysklad_rps=rps,
         accounts=tuple(_accounts()),
         port=port,
+        pilot_write=_flag("OZON_PILOT_WRITE", "0"),
+        pilot_account=os.environ.get("OZON_PILOT_ACCOUNT", "").strip(),
+        pilot_posting=os.environ.get("OZON_PILOT_POSTING", "").strip(),
+        pilot_topseller_paused=_flag("OZON_PILOT_TOPSELLER_PAUSED", "0"),
+        alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
+        alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
     )
 
 
@@ -152,4 +189,6 @@ def _route(suffix: str) -> Route:
         store=_clean_label(os.environ.get(prefix + "STORE", ""), "склад"),
         warehouse_stores=tuple(pairs),
         counterparty=_clean_label(os.environ.get(prefix + "COUNTERPARTY", ""), "контрагент"),
+        contract=_clean_label(os.environ.get(prefix + "CONTRACT", ""), "договор"),
+        sales_channel=_clean_label(os.environ.get(prefix + "SALES_CHANNEL", ""), "канал продаж"),
     )
