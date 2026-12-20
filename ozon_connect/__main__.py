@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
+    sub.add_parser("fbo-run", help="один проход FBO: чтение Ozon и заказ/отгрузка в МойСклад")
     sub.add_parser("fbs-reconcile", help="один проход незавершённых FBS по сроку сборки")
     sub.add_parser("ms-check", help="прочитать UUID организации, проекта, склада и статуса")
     sub.add_parser("backup", help="снять копию своей SQLite рядом с файлом базы")
@@ -65,8 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
     install_redaction(settings.secrets())
-    if settings.fbo_enabled:
-        log.warning("FBO включён, но этот выпуск его не исполняет и подписку Push не меняет")
+    if settings.fbo_enabled and not settings.fbo_since:
+        log.warning("FBO включён, но OZON_FBO_SINCE пуст: отправления FBO в МойСклад не идут")
     if settings.fbs_enabled and args.cmd != "serve":
         log.info("FBS включён: serve опрашивает каждые 5 минут, эта команда подписку Push не меняет")
     try:
@@ -95,6 +96,11 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.report import run_report
 
         print(run_report(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbo-run":
+        from ozon_connect.fbo import run_fbo
+
+        print(run_fbo(settings), end="")
         return 0
     if args.cmd == "fbs-poll":
         from ozon_connect.fbs_poll import run_poll

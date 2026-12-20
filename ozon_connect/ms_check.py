@@ -53,13 +53,17 @@ async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
     for account in accounts:
         names = {
             "organization": [account.route.organization],
-            "project": [account.route.project],
-            "store": [account.route.store, *(store for _, store in account.route.warehouse_stores)],
+            "project": [account.route.project, account.route.fbo_project],
+            "store": [
+                account.route.store,
+                *(store for _, store in account.route.warehouse_stores),
+                account.route.fbo_store,
+            ],
         }
         for role, path in _PATHS.items():
             seen: set[str] = set()
             for name in names[role]:
-                if name in seen:
+                if not name or name in seen:
                     continue
                 seen.add(name)
                 uuid, status = match_named(await _named(ms, path, name), name)
@@ -70,6 +74,7 @@ async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
             ("counterparty", "entity/counterparty", account.route.counterparty),
             ("contract", "entity/contract", account.route.contract),
             ("saleschannel", "entity/saleschannel", account.route.sales_channel),
+            ("saleschannel", "entity/saleschannel", account.route.fbo_sales_channel),
         ):
             if not label:
                 continue

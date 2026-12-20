@@ -22,7 +22,9 @@ COSTS_EVERY = timedelta(hours=1)
 _costs_at: datetime | None = None
 
 
-def observe_once(settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None) -> str:
+def observe_once(
+    settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None, fbo_poster=None,
+) -> str:
     moment = moment or datetime.now(UTC)
     lines: list[str] = []
     store = Store(settings.database_path)
@@ -33,7 +35,7 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             lines.append(f"справочник МойСклад: {getattr(error, 'code', None) or type(error).__name__}")
         if not settings.accounts:
             lines.append("кабинетов нет, Seller API не вызывался")
-        for account in settings.accounts:
+        for account in settings.accounts if settings.fbs_enabled else ():
             lines.append(_safe(account.id, lambda account=account: pull_account(
                 store, account, _DAYS, moment, list_poster,
             )))
@@ -48,6 +50,13 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             costs = _costs(settings, moment)
             if costs:
                 lines.append(costs)
+        if settings.fbo_enabled:
+            from ozon_connect.fbo import fbo_once
+
+            try:
+                lines.extend(fbo_once(settings, store, moment, fbo_poster, ms))
+            except Exception as error:
+                lines.append(f"FBO: сбой {getattr(error, 'code', None) or type(error).__name__}")
     finally:
         store.close()
     backup = settings.database_path.with_name(settings.database_path.name + ".bak")
