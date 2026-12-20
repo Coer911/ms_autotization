@@ -122,6 +122,18 @@ def _href_id(ref: dict | None) -> str:
     return href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
 
 
+def taken_at(store, account_id: str, posting_number: str) -> str:
+    """Самое раннее in_process_at отправления: отметка потери и снимки без даты не сдвигают."""
+    row = store.conn.execute(
+        """
+        SELECT MIN(in_process_at) AS taken FROM fbs_status_history
+        WHERE account_id = ? AND posting_number = ? AND in_process_at <> ''
+        """,
+        (account_id, posting_number),
+    ).fetchone()
+    return (row["taken"] if row else "") or ""
+
+
 def _uncertain(error: Exception) -> bool:
     import httpx
 
@@ -220,7 +232,9 @@ class _Run:
         self.number = posting["posting_number"]
         self.account_id = posting["account_id"]
         self.code = our_code(self.account_id, self.number)
-        self.writes = settings.pilot_open(self.account_id, self.number) if writes is None else writes
+        if writes is None:
+            writes = settings.pilot_open(self.account_id, self.number, taken_at(store, self.account_id, self.number))
+        self.writes = writes
         self.alert = alert
 
     async def finish(self, phase: str, detail: str, **ids) -> dict:
@@ -620,7 +634,10 @@ async def _run(settings, accounts) -> str:
         lines = []
         for account in accounts:
             for posting in store.postings(account.id):
-                if settings.external_writes_allowed and not settings.pilot_open(account.id, posting["posting_number"]):
+                number = posting["posting_number"]
+                if settings.external_writes_allowed and not settings.pilot_open(
+                    account.id, number, taken_at(store, account.id, number),
+                ):
                     continue
                 result = await apply_posting(store, settings, account, dict(posting), ms, now, alert=send_alert)
                 lines.append(f"{result['phase']}\t{result['posting_number']}\t{result['detail']}")

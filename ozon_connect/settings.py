@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from ozon_connect.errors import OzonError
@@ -74,21 +75,23 @@ class Settings:
     pilot_account: str = ""
     pilot_posting: str = ""
     pilot_topseller_paused: bool = False
+    write_since: str = ""
     alert_telegram_token: str = ""
     alert_telegram_chat: str = ""
 
     @property
     def external_writes_allowed(self) -> bool:
-        """Пилот одного кабинета и одного отправления. Сухой прогон это закрывает.
+        """Один кабинет: одно отправление (OZON_PILOT_POSTING) или все, принятые Ozon
+        начиная с OZON_WRITE_SINCE. Сухой прогон это закрывает.
 
-        TopSeller по API не заблокировать: владелец подтверждает паузу его импорта
-        для кабинета на время пилота флагом OZON_PILOT_TOPSELLER_PAUSED=1.
+        Чужие заказы по API не заблокировать: владелец подтверждает флагом
+        OZON_PILOT_TOPSELLER_PAUSED=1, что TopSeller и ручной ввод FBS по кабинету выключены.
         """
         return bool(
             self.pilot_write
             and not self.dry_run
             and self.pilot_account
-            and self.pilot_posting
+            and (self.pilot_posting or _since(self.write_since))
             and self.pilot_topseller_paused
         )
 
@@ -98,12 +101,14 @@ class Settings:
             values.extend((account.api_key, account.client_id))
         return tuple(value for value in values if value)
 
-    def pilot_open(self, account_id: str, posting_number: str) -> bool:
-        return (
-            self.external_writes_allowed
-            and account_id == self.pilot_account
-            and posting_number == self.pilot_posting
-        )
+    def pilot_open(self, account_id: str, posting_number: str, in_process_at: str = "") -> bool:
+        if not self.external_writes_allowed or account_id != self.pilot_account:
+            return False
+        if self.pilot_posting and posting_number == self.pilot_posting:
+            return True
+        since = _since(self.write_since)
+        taken = _since(in_process_at)
+        return since is not None and taken is not None and taken >= since
 
 
 def load_settings() -> Settings:
@@ -127,9 +132,27 @@ def load_settings() -> Settings:
         pilot_account=os.environ.get("OZON_PILOT_ACCOUNT", "").strip(),
         pilot_posting=os.environ.get("OZON_PILOT_POSTING", "").strip(),
         pilot_topseller_paused=_flag("OZON_PILOT_TOPSELLER_PAUSED", "0"),
+        write_since=_checked_since(os.environ.get("OZON_WRITE_SINCE", "").strip()),
         alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
         alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
     )
+
+
+def _since(value: str) -> datetime | None:
+    """Момент с поясом. Без пояса не принимаем: граница суток зависит от зоны."""
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _checked_since(value: str) -> str:
+    if value and _since(value) is None:
+        raise OzonError("OZON_WRITE_SINCE: ISO-время с поясом, например 2026-12-21T00:00:00+03:00", "BAD_SINCE")
+    return value
 
 
 def _accounts() -> list[Account]:

@@ -671,3 +671,45 @@ def test_loss_with_topseller_document_releases_our_reserve(tmp_path):
     assert (row["reserve"], row["quantity"], row["price"]) == (0, 2, 10050)
     assert not any(method == "PUT" and path == f"entity/customerorder/{ours['id']}" for method, path in fake.calls)
     assert "товар потерян" not in (ours.get("description") or "")
+
+
+def test_account_mode_writes_only_postings_from_since(tmp_path):
+    from dataclasses import replace
+
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    gate = dict(dry_run=False, pilot_write=True, pilot_account="CCR", pilot_topseller_paused=True)
+    late = replace(settings, write_since="2026-12-02T00:00:00+03:00", **gate)
+    early = replace(settings, write_since="2026-12-01T12:00:00+03:00", **gate)
+    try:
+        closed = _run(store, late, fake, writes=None)
+        assert closed["detail"] == "create_order"
+        assert not any(m in {"POST", "PUT"} for m, _ in fake.calls)
+        opened = _run(store, early, fake, writes=None)
+    finally:
+        store.close()
+    assert opened["detail"] == "order_only"
+    assert _posts(fake, "customerorder") == 1
+
+
+def test_account_mode_settings(monkeypatch):
+    import pytest
+
+    from ozon_connect.errors import OzonError
+
+    _clear(monkeypatch)
+    for key, value in {
+        "OZON_DRY_RUN": "0", "OZON_PILOT_WRITE": "1", "OZON_PILOT_ACCOUNT": "CCR",
+        "OZON_WRITE_SINCE": "2026-12-21T00:00:00+03:00",
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert load_settings().external_writes_allowed is False
+    monkeypatch.setenv("OZON_PILOT_TOPSELLER_PAUSED", "1")
+    settings = load_settings()
+    assert settings.pilot_open("CCR", "1-1-1", "2026-12-20T21:00:00Z") is True
+    assert settings.pilot_open("CCR", "1-1-1", "2026-12-20T20:59:59Z") is False
+    assert settings.pilot_open("CCR", "1-1-1", "") is False
+    assert settings.pilot_open("RUBY", "1-1-1", "2026-12-22T00:00:00Z") is False
+    monkeypatch.setenv("OZON_WRITE_SINCE", "2026-12-21")
+    with pytest.raises(OzonError):
+        load_settings()
