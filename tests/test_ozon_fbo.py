@@ -95,7 +95,7 @@ def _store(tmp_path) -> Store:
 
 
 def _pass(settings, store, fake, *postings) -> list[dict]:
-    pull_fbo(store, settings.accounts[0], MOMENT, _poster(*postings))
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(*postings), since=settings.fbo_since)
 
     async def go():
         ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
@@ -260,3 +260,45 @@ def test_missing_delivered_state_holds_after_demand(tmp_path):
     assert len(fake.db["demand"]) == 1
     result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
     assert len(fake.db["demand"]) == 1
+
+
+def test_open_posting_older_than_30_days_is_still_reread(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", since="2026-10-01T00:00:00+03:00")
+    old = _posting("delivering", at="2026-10-05T10:00:00Z")
+    _pass(settings, store, fake, old)
+    old["status"] = "delivered"
+    result = _pass(settings, store, fake, old)
+    assert result[0]["detail"] == "demand"
+
+
+def test_first_pass_reads_from_since(tmp_path):
+    store = _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", since="2026-10-01T00:00:00+03:00")
+    count = pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("delivered", at="2026-10-05T10:00:00Z")),
+                     since=settings.fbo_since)
+    assert count == 1
+
+
+def test_busy_lease_skips_posting(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    store.take_lease("CCR", "fbo:" + NUMBER, "other", NOW, "2026-12-20T12:10:00Z")
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert result == [{"posting_number": NUMBER, "phase": "busy", "detail": "lease"}]
+    assert _posts(fake) == []
+
+
+def test_stale_article_map_blocks_writes(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("delivered")))
+
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, "2026-12-22T12:00:00Z")
+        finally:
+            await ms.close()
+
+    assert asyncio.run(go())[0]["detail"] == "mapping_stale"
+    assert _posts(fake) == []

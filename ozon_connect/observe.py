@@ -51,7 +51,15 @@ def observe_once(
             if costs:
                 lines.append(costs)
         if settings.fbo_enabled:
-            from ozon_connect.fbo import fbo_once
+            from ozon_connect.fbo import fbo_accounts, fbo_once
+
+            if settings.fbo_writes_allowed:
+                for item in fbo_accounts(settings):
+                    if settings.external_writes_allowed and item.id == settings.pilot_account:
+                        continue
+                    refreshed = _refresh_mapping(settings, store, moment, account=item.id)
+                    if refreshed:
+                        lines.append(refreshed)
 
             try:
                 lines.extend(fbo_once(settings, store, moment, fbo_poster, ms))
@@ -78,10 +86,10 @@ def observe_loop(settings, stop: threading.Event, interval: int = INTERVAL) -> N
             return
 
 
-def _refresh_mapping(settings, store, moment: datetime, execute=None) -> str:
+def _refresh_mapping(settings, store, moment: datetime, execute=None, account: str = "") -> str:
     """Исполнитель не пишет по карте старше суток, поэтому кабинет с открытой записью
     перечитывает её раз в 12 часов; после неудачи повтор не чаще раза в 30 минут."""
-    account = settings.pilot_account
+    account = account or settings.pilot_account
     latest = store.latest_run(account)
     if latest is not None:
         if latest["status"] == "complete":

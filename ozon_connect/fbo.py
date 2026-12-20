@@ -18,14 +18,18 @@ from datetime import UTC, datetime, timedelta
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_apply import (
+    LEASE,
+    MAPPING_MAX_AGE,
     _client,
     _href_id,
+    _parse,
     _positions_of,
     _ref,
     _rows,
     _stamp,
     _uncertain,
     kopecks,
+    owner_id,
 )
 from ozon_connect.fbs_events import _poll_lines, _text
 from ozon_connect.fbs_poll import _collect
@@ -36,6 +40,7 @@ DAYS = 30
 CANCELLED = frozenset({"cancelled"})
 DELIVERED = "delivered"
 DELIVERED_STATE = "ДОСТАВЛЕН / ВЫПОЛНЕН"
+FINAL = frozenset({"demand", "cancelled", "cancelled_without_order"})
 
 
 def fbo_code(account_id: str, posting_number: str) -> str:
@@ -66,7 +71,29 @@ def collect_fbo(post, since: str, until: str) -> list[dict]:
     return _collect(post, body_for)
 
 
-def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = DAYS) -> int:
+def window_start(store: Store, account_id: str, end: datetime, since: str, days: int = DAYS) -> datetime:
+    """Последние days суток, но не позже самого старого незакрытого отправления.
+
+    Первый проход после OZON_FBO_SINCE читает всё с этой даты. Seller API длиннее года не отдаёт.
+    """
+    start = end - timedelta(days=days)
+    rows = store.fbo_postings(account_id)
+    candidates: list[str] = []
+    if since and not rows:
+        candidates.append(since)
+    for row in rows:
+        final = row["phase"] in {"done", "skip"} and row["detail"] in FINAL
+        taken, cut = _parse(row["in_process_at"]), _parse(since)
+        if not final and taken is not None and cut is not None and taken >= cut:
+            candidates.append(row["in_process_at"])
+    for value in candidates:
+        moment = _parse(value)
+        if moment is not None and moment < start:
+            start = moment
+    return max(start, end - timedelta(days=364))
+
+
+def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = DAYS, since: str = "") -> int:
     def post(body: dict) -> dict:
         if poster is not None:
             return poster(body)
@@ -74,7 +101,7 @@ def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = D
 
     end = moment.astimezone(UTC).replace(microsecond=0)
     found: list[dict] = []
-    cursor = end - timedelta(days=days)
+    cursor = window_start(store, account.id, end, since, days)
     while cursor < end:
         chunk = min(cursor + timedelta(days=7), end)
         found.extend(collect_fbo(post, _stamp(cursor), _stamp(chunk)))
@@ -103,7 +130,7 @@ def _lines(posting: dict, mappings: dict) -> tuple[list[dict], list[str]]:
         if not isinstance(item.get("quantity"), int) or item["quantity"] < 1 or not item.get("price"):
             blockers.append(f"bad_line:{offer}")
             continue
-        lines.append({**item, "ms_id": link.ms_id, "ms_type": link.ms_type})
+        lines.append({**item, "ms_id": link.ms_id, "ms_type": link.ms_type, "verified_at": link.last_verified_at})
     return lines, blockers
 
 
@@ -245,30 +272,55 @@ async def apply_account(settings, store: Store, account, ms, now: str) -> list[d
     refs, missing = _refs(store, account)
     mappings = store.load_mappings(account.id)
     writes = settings.fbo_writes_allowed
+    owner = owner_id()
     out: list[dict] = []
     for row in store.fbo_postings(account.id):
         posting = dict(row)
         number = posting["posting_number"]
         if not settings.fbo_open(posting["in_process_at"]):
             continue
-        if posting["phase"] == "done" and posting["detail"] in {"demand", "cancelled"}:
+        if posting["phase"] in {"done", "skip"} and posting["detail"] in FINAL:
             continue
         lines, blockers = _lines(posting, mappings)
+        stale = _map_stale(store, account.id, lines, now) if writes else ""
         if missing:
             res = {"posting_number": number, "phase": "blocked", "detail": "directory:" + ",".join(missing)}
         elif blockers:
             res = {"posting_number": number, "phase": "blocked", "detail": ",".join(blockers)}
+        elif stale:
+            res = {"posting_number": number, "phase": "blocked", "detail": stale}
         elif ms is None:
             res = {"posting_number": number, "phase": "blocked", "detail": "no_client"}
         else:
+            key = "fbo:" + number
+            moment = _parse(now) or datetime.now(UTC)
+            if not store.take_lease(account.id, key, owner, now, _stamp(moment + LEASE)):
+                out.append({"posting_number": number, "phase": "busy", "detail": "lease"})
+                continue
             try:
                 res = await apply_fbo(settings, account, posting, refs, lines, ms, writes)
             except Exception as error:
                 code = error.code if isinstance(error, OzonError) else type(error).__name__
                 res = {"posting_number": number, "phase": "failed", "detail": code}
+            finally:
+                store.drop_lease(account.id, key, owner)
         store.save_fbo_result(account.id, number, res, now)
         out.append(res)
     return out
+
+
+def _map_stale(store: Store, account_id: str, lines: list[dict], now: str) -> str:
+    """Не пишем по карте артикулов старше суток: товар мог переехать на другую карточку."""
+    moment = _parse(now) or datetime.now(UTC)
+    latest = store.latest_run(account_id)
+    finished = _parse(latest["finished_at"] or "") if latest is not None else None
+    if latest is None or latest["status"] != "complete" or finished is None or moment - finished > MAPPING_MAX_AGE:
+        return "mapping_stale"
+    for line in lines:
+        verified = _parse(line.get("verified_at") or "")
+        if verified is None or moment - verified > MAPPING_MAX_AGE:
+            return "mapping_stale"
+    return ""
 
 
 def fbo_accounts(settings) -> list:
@@ -290,7 +342,7 @@ def fbo_once(settings, store: Store, moment: datetime, poster=None, ms=None) -> 
 
     for account in fbo_accounts(settings):
         try:
-            count = pull_fbo(store, account, moment, poster)
+            count = pull_fbo(store, account, moment, poster, since=settings.fbo_since)
         except OzonError as error:
             lines.append(f"{account.id} FBO: чтение Ozon {error.code}")
             continue
