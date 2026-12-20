@@ -312,3 +312,50 @@ def test_posting_number_with_filter_syntax_is_rejected(tmp_path):
 
     with pytest.raises(OzonError):
         fbo_row(_posting("delivered", number="1-1-1;externalCode=x"))
+
+
+def test_v3_quantity_as_string_is_read(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    posting = _posting("awaiting_deliver")
+    posting["products"][0]["quantity"] = "3"
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, posting)
+    [position] = fake.position_rows(result[0]["ms_order_id"])
+    assert position["quantity"] == 3
+
+
+def _apply_at(settings, store, fake, now):
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, now)
+        finally:
+            await ms.close()
+
+    return asyncio.run(go())
+
+
+def test_stale_map_still_releases_reserve_on_cancel(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("cancelled")), since=settings.fbo_since)
+    result = _apply_at(settings, store, fake, "2026-12-22T12:00:00Z")
+    assert result[0]["detail"] == "cancelled"
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+
+
+def test_earlier_since_is_backfilled(tmp_path):
+    store = _store(tmp_path)
+    late = _settings(tmp_path / "ozon.sqlite3", since="2026-12-01T00:00:00+03:00")
+    old = _posting("delivered", "300-1-1", "2026-10-05T10:00:00Z")
+    pull_fbo(store, late.accounts[0], MOMENT, _poster(_posting("delivered"), old), since=late.fbo_since)
+    assert [r["posting_number"] for r in store.fbo_postings("CCR")] == [NUMBER]
+    pull_fbo(store, late.accounts[0], MOMENT, _poster(_posting("delivered"), old), since="2026-10-01T00:00:00+03:00")
+    assert {r["posting_number"] for r in store.fbo_postings("CCR")} == {NUMBER, "300-1-1"}
+
+
+def test_failed_import_does_not_block_with_fresh_map(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    store.fail_run(store.begin_run("CCR", NOW), NOW, "boom")
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 
@@ -37,6 +38,8 @@ from ozon_connect.fbs_poll import _collect
 from ozon_connect.ozon_read import post_fbo_list
 from ozon_connect.store import Store
 
+log = logging.getLogger("ozon_connect.fbo")
+
 DAYS = 30
 POSTING = re.compile(r"\d{1,20}-\d{1,10}-\d{1,5}")
 CANCELLED = frozenset({"cancelled"})
@@ -58,8 +61,20 @@ def fbo_row(posting: dict) -> dict:
         "posting_number": number,
         "status": _text(posting.get("status"), "status"),
         "in_process_at": posting.get("in_process_at") or posting.get("created_at") or "",
-        "lines_json": _poll_lines(posting.get("products", [])),
+        "lines_json": _poll_lines(_int_quantities(posting.get("products", []))),
     }
+
+
+def _int_quantities(products: object) -> object:
+    """В v3 quantity — int64 строкой."""
+    if not isinstance(products, list):
+        return products
+    fixed = []
+    for item in products:
+        if isinstance(item, dict) and isinstance(item.get("quantity"), str) and item["quantity"].isdigit():
+            item = {**item, "quantity": int(item["quantity"])}
+        fixed.append(item)
+    return fixed
 
 
 def collect_fbo(post, since: str, until: str) -> list[dict]:
@@ -84,7 +99,7 @@ def window_start(store: Store, account_id: str, end: datetime, since: str, days:
     start = end - timedelta(days=days)
     rows = store.fbo_postings(account_id)
     candidates: list[str] = []
-    if since and not rows:
+    if since and store.fbo_since_read(account_id) != since:
         candidates.append(since)
     for row in rows:
         final = row["phase"] in {"done", "skip"} and row["detail"] in FINAL
@@ -112,11 +127,15 @@ def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = D
         found.extend(collect_fbo(post, _stamp(cursor), _stamp(chunk)))
         cursor = chunk
     observed = _stamp(end)
+    if since:
+        store.set_fbo_since_read(account.id, since)
     saved = 0
     for raw in found:
         try:
             row = fbo_row(raw)
-        except OzonError:
+        except OzonError as error:
+            number = raw.get("posting_number") if isinstance(raw, dict) else None
+            log.warning("FBO %s: отправление %r не прочитано: %s", account.id, str(number)[:40], error.code)
             continue
         store.save_fbo(account.id, row, observed)
         saved += 1
@@ -214,7 +233,9 @@ async def _create(ms, entity: str, body: dict) -> dict:
         raise OzonError(f"{entity} не подтверждён, следующий проход найдёт или создаст", "UNCERTAIN") from None
 
 
-async def apply_fbo(settings, account, posting: dict, refs: dict, lines: list[dict], ms, writes: bool) -> dict:
+async def apply_fbo(
+    settings, account, posting: dict, refs: dict, lines: list[dict], ms, writes: bool, stale: str = "",
+) -> dict:
     number = posting["posting_number"]
     status = posting["status"]
     code = fbo_code(account.id, number)
@@ -252,6 +273,8 @@ async def apply_fbo(settings, account, posting: dict, refs: dict, lines: list[di
     if order is None:
         if not writes:
             return result("dry_run", "create_order")
+        if stale:
+            return result("blocked", stale)
         order = await _create(ms, "customerorder", _body(code, number, refs, lines, reserve=True))
         order_id = order["id"]
 
@@ -263,6 +286,8 @@ async def apply_fbo(settings, account, posting: dict, refs: dict, lines: list[di
             return result("hold", "demand_wrong_order", order_id, demand_id)
     elif not writes:
         return result("dry_run", "create_demand", order_id)
+    elif stale:
+        return result("blocked", stale, order_id)
     else:
         body = _body(code, number, refs, lines, reserve=None)
         body["customerOrder"] = _ref("customerorder", order_id)
@@ -299,8 +324,6 @@ async def apply_account(settings, store: Store, account, ms, now: str) -> list[d
             res = {"posting_number": number, "phase": "blocked", "detail": "directory:" + ",".join(missing)}
         elif blockers:
             res = {"posting_number": number, "phase": "blocked", "detail": ",".join(blockers)}
-        elif stale:
-            res = {"posting_number": number, "phase": "blocked", "detail": stale}
         elif ms is None:
             res = {"posting_number": number, "phase": "blocked", "detail": "no_client"}
         else:
@@ -310,7 +333,7 @@ async def apply_account(settings, store: Store, account, ms, now: str) -> list[d
                 out.append({"posting_number": number, "phase": "busy", "detail": "lease"})
                 continue
             try:
-                res = await apply_fbo(settings, account, posting, refs, lines, ms, writes)
+                res = await apply_fbo(settings, account, posting, refs, lines, ms, writes, stale)
             except Exception as error:
                 code = error.code if isinstance(error, OzonError) else type(error).__name__
                 res = {"posting_number": number, "phase": "failed", "detail": code}
@@ -324,9 +347,9 @@ async def apply_account(settings, store: Store, account, ms, now: str) -> list[d
 def _map_stale(store: Store, account_id: str, lines: list[dict], now: str) -> str:
     """Не пишем по карте артикулов старше суток: товар мог переехать на другую карточку."""
     moment = _parse(now) or datetime.now(UTC)
-    latest = store.latest_run(account_id)
+    latest = store.latest_complete_run(account_id)
     finished = _parse(latest["finished_at"] or "") if latest is not None else None
-    if latest is None or latest["status"] != "complete" or finished is None or moment - finished > MAPPING_MAX_AGE:
+    if finished is None or moment - finished > MAPPING_MAX_AGE:
         return "mapping_stale"
     for line in lines:
         verified = _parse(line.get("verified_at") or "")
@@ -368,8 +391,15 @@ def fbo_once(settings, store: Store, moment: datetime, poster=None, ms=None) -> 
 
 
 def run_fbo(settings) -> str:
+    from ozon_connect.observe import _refresh_mapping
+
     store = Store(settings.database_path)
     try:
+        if settings.fbo_writes_allowed:
+            for account in fbo_accounts(settings):
+                refreshed = _refresh_mapping(settings, store, datetime.now(UTC), account=account.id)
+                if refreshed:
+                    print(refreshed)
         return "\n".join(fbo_once(settings, store, datetime.now(UTC))) + "\n"
     finally:
         store.close()
