@@ -67,8 +67,8 @@ def post_fbs_unfulfilled(client_id: str, api_key: str, body: dict) -> dict:
 
 
 def post_fbs_get(client_id: str, api_key: str, posting_number: str) -> dict:
-    """Только чтение отправления с финансовыми данными."""
-    body = {"posting_number": posting_number, "with": {"financial_data": True}}
+    """Только чтение отправления: финансы, аналитика (оплата, регион) и штрихкоды наклейки."""
+    body = {"posting_number": posting_number, "with": {"financial_data": True, "analytics_data": True, "barcodes": True}}
     return _post(client_id, api_key, "/v3/posting/fbs/get", body)
 
 
