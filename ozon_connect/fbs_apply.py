@@ -222,7 +222,8 @@ def _short(need: dict[str, int], free: dict[str, float], mine: dict[str, float] 
 
 
 class _Run:
-    def __init__(self, store, settings, account, posting, ms, now, writes, alert, owner):
+    def __init__(self, store, settings, account, posting, ms, now, writes, alert, owner, details=None):
+        self.details = details
         self.store = store
         self.owner = owner
         self.settings = settings
@@ -290,6 +291,7 @@ async def apply_posting(
     writes: bool | None = None,
     alert=None,
     owner: str | None = None,
+    details=None,
 ) -> dict:
     """Один номер под арендой. Второй исполнитель того же номера получает busy."""
     owner = owner or owner_id()
@@ -298,7 +300,7 @@ async def apply_posting(
     account_id = posting["account_id"]
     if not store.take_lease(account_id, number, owner, now, _stamp(moment + LEASE)):
         return {"posting_number": number, "phase": "busy", "detail": "lease"}
-    run = _Run(store, settings, account, posting, ms, now, writes, alert, owner)
+    run = _Run(store, settings, account, posting, ms, now, writes, alert, owner, details)
     try:
         return await _apply(run, moment)
     except LeaseLost:
@@ -419,7 +421,11 @@ async def _apply(run: _Run, moment: datetime) -> dict:
         short = _short(need, await free_stock(run.ms, refs["store"], list(need)))
         if short:
             await run.warn("STOCK", f"{account_id} {number}: свободного остатка мало, заказ без резерва и без отгрузки")
-        order = await run.create("customerorder", _order_body(run, lines, refs, reserve=not short))
+        body = _order_body(run, lines, refs, reserve=not short)
+        comment = await _comment(run)
+        if comment:
+            body["description"] = comment
+        order = await run.create("customerorder", body)
         order_id = order["id"]
         store.save_apply(account_id, number, "order_created", "order", run.now, ms_order_id=order_id)
         if await run.foreign("customerorder"):
@@ -605,6 +611,58 @@ def _order_body(run: _Run, lines, refs, *, reserve: bool) -> dict:
     }
 
 
+async def _comment(run: _Run) -> str:
+    """Комментарий как у TopSeller. Ozon недоступен — заказ создаётся без комментария, а не встаёт."""
+    if run.details is None:
+        return ""
+    try:
+        posting = await run.details(run.number)
+    except Exception as exc:
+        await run.warn("COMMENT", f"{run.account_id} {run.number}: комментарий не собран: {type(exc).__name__}")
+        return ""
+    return order_comment(run.account_id, run.number, posting or {})
+
+
+def _money(value) -> str:
+    try:
+        return f"{Decimal(str(value)).quantize(Decimal('0.01'), ROUND_HALF_UP)}"
+    except ArithmeticError:
+        return ""
+
+
+def order_comment(account_id: str, number: str, posting: dict) -> str:
+    lines = [f"ОЗОН ФБС {account_id} — отправление {number}"]
+    total = Decimal(0)
+    for item in posting.get("products") or []:
+        price = _money(item.get("price"))
+        quantity = item.get("quantity")
+        if price and isinstance(quantity, int):
+            total += Decimal(price) * quantity
+        lines += [
+            f"{item.get('offer_id') or ''} — артикул товара",
+            f"{price} — цена товара",
+            f"{item.get('name') or ''} — имя товара",
+            f"{quantity if quantity is not None else ''} — количество товара",
+        ]
+    if total:
+        lines.append(f"{total} — сумма заказа")
+    shipment = _parse(posting.get("shipment_date") or "")
+    if shipment:
+        lines.append(f"{shipment.astimezone(MSK).date().isoformat()} — дата отгрузки")
+    barcodes = posting.get("barcodes") or {}
+    analytics = posting.get("analytics_data") or {}
+    pairs = [
+        (barcodes.get("upper_barcode"), "верхний баркод наклейки"),
+        (barcodes.get("lower_barcode"), "нижний баркод наклейки"),
+        (analytics.get("payment_type_group_name"), "тип оплаты"),
+        (analytics.get("region"), "регион доставки"),
+        (analytics.get("city"), "город доставки"),
+        ("юрлицо" if analytics.get("is_legal") else "", "покупатель"),
+    ]
+    lines += [f"{value} — {label}" for value, label in pairs if value]
+    return "\n".join(line for line in lines if not line.startswith(" — "))[:DESCRIPTION_MAX]
+
+
 def _demand_body(run: _Run, lines, refs, order_id: str) -> dict:
     return {
         **_common(run, refs),
@@ -632,6 +690,17 @@ async def _client(settings):
     return MoySklad(settings.moysklad_token, rps=settings.moysklad_rps)
 
 
+def _details(account):
+    from ozon_connect.fbs_costs import Ozon
+
+    ozon = Ozon(account)
+
+    async def fetch(number: str) -> dict:
+        return await asyncio.to_thread(ozon.posting, number)
+
+    return fetch
+
+
 def run_apply(settings, account: str | None = None) -> str:
     return asyncio.run(_run(settings, _chosen(settings, account)))
 
@@ -651,7 +720,9 @@ async def _run(settings, accounts) -> str:
                     account.id, number, taken_at(store, account.id, number),
                 ):
                     continue
-                result = await apply_posting(store, settings, account, dict(posting), ms, now, alert=send_alert)
+                result = await apply_posting(
+                    store, settings, account, dict(posting), ms, now, alert=send_alert, details=_details(account),
+                )
                 lines.append(f"{result['phase']}\t{result['posting_number']}\t{result['detail']}")
         return "\n".join(lines or ["отправлений нет"]) + "\n"
     finally:

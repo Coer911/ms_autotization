@@ -11,7 +11,7 @@ import httpx
 
 from hub.moysklad.client import MoySklad
 from ozon_connect.alerts import RedactSecrets, install_redaction, send_alert
-from ozon_connect.fbs_apply import apply_posting, mark_loss, need_by_id
+from ozon_connect.fbs_apply import apply_posting, mark_loss, need_by_id, order_comment
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_policy import (
     ASSEMBLED_STATE,
@@ -125,7 +125,7 @@ def _observe(store, settings, status, products=None, substatus="", at=LATER):
     return store.record_fbs(row)
 
 
-def _run(store, settings, fake, *, writes=True, now=NOW, retries=1, owner=None):
+def _run(store, settings, fake, *, writes=True, now=NOW, retries=1, owner=None, details=None):
     posting = dict(store.posting("CCR", "100-1-1"))
     ms = MoySklad("test-token", transport=fake.transport(), retries=retries, rps=20)
 
@@ -133,7 +133,7 @@ def _run(store, settings, fake, *, writes=True, now=NOW, retries=1, owner=None):
         try:
             return await apply_posting(
                 store, settings, settings.accounts[0], posting, ms, now,
-                writes=writes, alert=send_alert, owner=owner,
+                writes=writes, alert=send_alert, owner=owner, details=details,
             )
         finally:
             await ms.close()
@@ -752,3 +752,52 @@ def test_account_mode_settings(monkeypatch):
     monkeypatch.setenv("OZON_WRITE_SINCE", "2026-12-21")
     with pytest.raises(OzonError):
         load_settings()
+
+
+LIVE_POSTING = {
+    "analytics_data": {"region": "", "city": "", "payment_type_group_name": "Банковская карта", "is_legal": True},
+    "barcodes": {"upper_barcode": "851852193612000", "lower_barcode": "851852193612000"},
+    "shipment_date": "2026-12-21T12:59:00Z",
+    "products": [{"offer_id": "ALTAYMOUNTH500", "name": "Алтайский травяной чай Tea Dealer, 500 г",
+                  "price": "1802.0000", "quantity": 1}],
+}
+
+
+def test_order_comment_matches_topseller_template_without_empty_lines():
+    assert order_comment("CCR", "0298554874-0014-4", LIVE_POSTING) == (
+        "ОЗОН ФБС CCR — отправление 0298554874-0014-4\n"
+        "ALTAYMOUNTH500 — артикул товара\n"
+        "1802.00 — цена товара\n"
+        "Алтайский травяной чай Tea Dealer, 500 г — имя товара\n"
+        "1 — количество товара\n"
+        "1802.00 — сумма заказа\n"
+        "2026-12-21 — дата отгрузки\n"
+        "851852193612000 — верхний баркод наклейки\n"
+        "851852193612000 — нижний баркод наклейки\n"
+        "Банковская карта — тип оплаты\n"
+        "юрлицо — покупатель"
+    )
+
+
+def test_new_order_gets_comment_and_ozon_failure_does_not_block(tmp_path):
+    async def ok(number):
+        return LIVE_POSTING
+
+    async def broken(number):
+        raise OSError("ozon down")
+
+    for details, expected in ((ok, "ALTAYMOUNTH500 — артикул товара"), (broken, None)):
+        fake = FakeMoySklad()
+        settings, store = _prepare_dir(tmp_path, details.__name__, fake)
+        try:
+            assert _run(store, settings, fake, details=details)["phase"] == "done"
+        finally:
+            store.close()
+        description = _only(fake, "customerorder").get("description")
+        assert (expected in description) if expected else not description
+
+
+def _prepare_dir(tmp_path, name, fake):
+    folder = tmp_path / name
+    folder.mkdir()
+    return _prepare(folder, fake)
