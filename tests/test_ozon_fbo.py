@@ -302,3 +302,13 @@ def test_stale_article_map_blocks_writes(tmp_path):
 
     assert asyncio.run(go())[0]["detail"] == "mapping_stale"
     assert _posts(fake) == []
+
+
+def test_posting_number_with_filter_syntax_is_rejected(tmp_path):
+    import pytest
+
+    from ozon_connect.errors import OzonError
+    from ozon_connect.fbo import fbo_row
+
+    with pytest.raises(OzonError):
+        fbo_row(_posting("delivered", number="1-1-1;externalCode=x"))

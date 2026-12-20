@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 
 from ozon_connect.errors import OzonError
@@ -37,6 +38,7 @@ from ozon_connect.ozon_read import post_fbo_list
 from ozon_connect.store import Store
 
 DAYS = 30
+POSTING = re.compile(r"\d{1,20}-\d{1,10}-\d{1,5}")
 CANCELLED = frozenset({"cancelled"})
 DELIVERED = "delivered"
 DELIVERED_STATE = "ДОСТАВЛЕН / ВЫПОЛНЕН"
@@ -49,8 +51,11 @@ def fbo_code(account_id: str, posting_number: str) -> str:
 
 def fbo_row(posting: dict) -> dict:
     """Имя покупателя, адрес и финансы в базу не попадают."""
+    number = _text(posting.get("posting_number"), "posting_number")
+    if not POSTING.fullmatch(number):
+        raise OzonError("posting_number FBO не вида цифры-цифры-цифры", "FBO")
     return {
-        "posting_number": _text(posting.get("posting_number"), "posting_number"),
+        "posting_number": number,
         "status": _text(posting.get("status"), "status"),
         "in_process_at": posting.get("in_process_at") or posting.get("created_at") or "",
         "lines_json": _poll_lines(posting.get("products", [])),
@@ -107,9 +112,15 @@ def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = D
         found.extend(collect_fbo(post, _stamp(cursor), _stamp(chunk)))
         cursor = chunk
     observed = _stamp(end)
+    saved = 0
     for raw in found:
-        store.save_fbo(account.id, fbo_row(raw), observed)
-    return len(found)
+        try:
+            row = fbo_row(raw)
+        except OzonError:
+            continue
+        store.save_fbo(account.id, row, observed)
+        saved += 1
+    return saved
 
 
 def _lines(posting: dict, mappings: dict) -> tuple[list[dict], list[str]]:
@@ -187,7 +198,8 @@ def _body(code: str, number: str, refs: dict, lines: list[dict], *, reserve: boo
 
 
 async def _ours(ms, entity: str, code: str) -> list[dict]:
-    return await _rows(ms, f"entity/{entity}", filter=f"externalCode={code}")
+    rows = await _rows(ms, f"entity/{entity}", filter=f"externalCode={code}")
+    return [row for row in rows if row.get("externalCode") == code]
 
 
 async def _create(ms, entity: str, body: dict) -> dict:
