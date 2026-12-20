@@ -713,3 +713,26 @@ def test_account_mode_settings(monkeypatch):
     monkeypatch.setenv("OZON_WRITE_SINCE", "2026-12-21")
     with pytest.raises(OzonError):
         load_settings()
+
+
+def test_write_modes_are_exclusive(monkeypatch):
+    import pytest
+
+    from ozon_connect.errors import OzonError
+    from ozon_connect.settings import Settings
+
+    _clear(monkeypatch)
+    for key, value in {
+        "OZON_DRY_RUN": "0", "OZON_PILOT_WRITE": "1", "OZON_PILOT_ACCOUNT": "CCR",
+        "OZON_PILOT_TOPSELLER_PAUSED": "1", "OZON_PILOT_POSTING": "1-1-1",
+        "OZON_WRITE_SINCE": "2026-12-21T00:00:00+03:00",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(OzonError):
+        load_settings()
+    monkeypatch.delenv("OZON_WRITE_SINCE")
+    single = load_settings()
+    assert single.pilot_open("CCR", "1-1-1", "2026-01-01T00:00:00Z") is True
+    assert single.pilot_open("CCR", "2-2-2", "2026-12-22T00:00:00Z") is False
+    both = Settings(**{**single.__dict__, "write_since": "2026-12-21T00:00:00+03:00"})
+    assert both.external_writes_allowed is False

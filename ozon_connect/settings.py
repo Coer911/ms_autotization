@@ -91,7 +91,7 @@ class Settings:
             self.pilot_write
             and not self.dry_run
             and self.pilot_account
-            and (self.pilot_posting or _since(self.write_since))
+            and bool(self.pilot_posting) != bool(_since(self.write_since))
             and self.pilot_topseller_paused
         )
 
@@ -104,8 +104,8 @@ class Settings:
     def pilot_open(self, account_id: str, posting_number: str, in_process_at: str = "") -> bool:
         if not self.external_writes_allowed or account_id != self.pilot_account:
             return False
-        if self.pilot_posting and posting_number == self.pilot_posting:
-            return True
+        if self.pilot_posting:
+            return posting_number == self.pilot_posting
         since = _since(self.write_since)
         taken = _since(in_process_at)
         return since is not None and taken is not None and taken >= since
@@ -119,7 +119,7 @@ def load_settings() -> Settings:
     if rps is not None and rps < 1:
         raise OzonError("OZON_MOYSKLAD_RPS должен быть пустым или целым больше нуля", "BAD_RPS")
     port = int(os.environ.get("PORT", "8080"))
-    return Settings(
+    settings = Settings(
         database_path=database_path,
         dry_run=_flag("OZON_DRY_RUN", "1"),
         fbs_enabled=_flag("OZON_FBS_ENABLED", "0"),
@@ -136,6 +136,9 @@ def load_settings() -> Settings:
         alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
         alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
     )
+    if settings.pilot_posting and settings.write_since:
+        raise OzonError("OZON_PILOT_POSTING и OZON_WRITE_SINCE вместе не задаются: выберите один режим", "BAD_WRITE_MODE")
+    return settings
 
 
 def _since(value: str) -> datetime | None:
