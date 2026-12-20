@@ -146,6 +146,10 @@ def _xlsx_key(day: date) -> str:
     return f"ls:xlsx:{day.isoformat()}"
 
 
+def _warn_key(day: date) -> str:
+    return f"ls:warn:{day.isoformat()}"
+
+
 def _empty_day() -> dict:
     return {
         "status": "open", "orders": {}, "late": [], "frozen_ids": [],
@@ -586,14 +590,16 @@ class LogisticsPublish(Automation):
             "PUBLISH", day=slot, file=name, orders=len(orders), sha256=digest)
         from ..channels.notify_text import route_text
         caption = route_text("PUBLISH", {"day": slot, "file": name, "orders": len(orders)})
-        missing = getattr(self, "_missing", [])
+        warn = _pointer(await ctx.storage.get(_warn_key(day))) or {}
+        missing = warn.get("missing", [])
         if missing:
             caption += (f"\n📒 Нет в базе адресов ({len(missing)}): {', '.join(missing)}. "
                         "Взял адрес и телефон из МойСклад — добавьте их в базу.")
-        no_address = getattr(self, "_no_address", [])
+        no_address = warn.get("no_address", [])
         if no_address:
             caption += (f"\n❗ Без адреса ({len(no_address)}): {', '.join(no_address)}. "
-                        "Ни в заказе, ни в базе адреса нет — уточните у клиента.")
+                        "В заказе адреса нет, в базе контрагент не найден или точек несколько — "
+                        "уточните адрес у клиента.")
         await ctx.channels.notify_document(name, data, caption)
         log.info("опубликован %s заказов %s", name, len(orders))
         return f"PUBLISH {name} заказов {len(orders)}"
@@ -607,8 +613,6 @@ class LogisticsPublish(Automation):
                               str(self.base_sheet or DEFAULT_SHEET))
         rows: list[dict] = []
         seen: dict[tuple, dict] = {}
-        self._missing = []
-        self._no_address = []
         for order in orders:
             found = match(base, order.get("counterparty") or "", order.get("address") or "")
             if found is not None:
@@ -633,9 +637,10 @@ class LogisticsPublish(Automation):
                        "comment": order.get("comment") or "", "start": start, "end": end,
                        "places": 1, "source": "МойСклад"}
                 if not str(row["address"]).strip():
-                    self._no_address.append(row["counterparty"] or str(order.get("name") or ""))
+                    row["warn"] = "no_address"
+                elif base:
+                    row["warn"] = "missing"
                 if base:
-                    self._missing.append(row["counterparty"])
                     await ctx.channels.route_note("NOT_IN_BASE", order=order.get("name"),
                                                   counterparty=row["counterparty"])
             rows.append(row)
@@ -649,6 +654,10 @@ async def _payload(ctx: Context, day: date, orders: list[dict], publication_id: 
         return base64.b64decode(cached)
     lines = await rows(ctx, orders) if rows else orders
     data = build_route_xlsx(day_text(day), lines, publication_id)
+    # предупреждения для подписи живут рядом с кешем файла: повтор и рестарт их не теряют
+    warn = {kind: [str(line.get("counterparty") or "") for line in lines if line.get("warn") == kind]
+            for kind in ("missing", "no_address")}
+    await ctx.storage.set(_warn_key(day), json.dumps(warn, ensure_ascii=False))
     await ctx.storage.set(_xlsx_key(day), base64.b64encode(data).decode("ascii"))
     return data
 

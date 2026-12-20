@@ -723,6 +723,35 @@ async def test_api_order_without_address_and_not_in_base_is_kept_with_warning(fa
     assert (await _publish(hub))[0].status == "done"
     rows = list(load_workbook(BytesIO(_published(hub)))["МЛ"].iter_rows(min_row=2, values_only=True))
     assert len(rows) == 1 and rows[0][7] == "ООО «Ромашка»" and not rows[0][5]
+    caption = hub.channels.documents[0]["caption"]
+    assert "Без адреса (1): ООО «Ромашка»" in caption
+    assert "Нет в базе адресов" not in caption               # одна строка — одно предупреждение
+
+
+async def test_address_warning_survives_publication_retry(fake, make_hub):
+    hub = await make_hub(_with_base())
+    hub.settings.telegram_token, hub.settings.notify_chat = "tg", "-100"
+    hub.channels.disk.files[BASE_PATH] = _base_xlsx([["Тихая 3", None, "ИП Другой", "1"]])
+    order = _prepare(fake)
+    order["shipmentAddress"] = ""
+    await _see(hub, fake, order)
+    await _move(hub, fake, order)
+    real = hub.channels.disk_upload_new
+    calls = []
+
+    async def flaky(path, body):
+        calls.append(path)
+        if len(calls) == 1:
+            raise DiskError(500, "сбой Диска")
+        return await real(path, body)
+    hub.channels.disk_upload_new = flaky
+    assert (await _publish(hub))[0].status == "failed"
+    from sqlalchemy import update
+
+    from hub.storage import runs
+    async with hub.storage.engine.begin() as conn:
+        await conn.execute(update(runs).values(next_at="2000-01-01T00:00:00"))
+    assert (await hub.engine.retry_due())[0].status == "done"    # кеш файла, _rows не вызывался
     assert "Без адреса (1): ООО «Ромашка»" in hub.channels.documents[0]["caption"]
 
 
