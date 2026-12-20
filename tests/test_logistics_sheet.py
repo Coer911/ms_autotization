@@ -694,6 +694,38 @@ async def test_publish_takes_rows_from_base_verbatim(fake, make_hub):
     assert any(n["kind"] == "NOT_IN_BASE" for n in hub.channels.sent)
 
 
+async def test_api_order_without_address_is_collected_and_takes_base_address(fake, make_hub):
+    hub = await make_hub(_with_base())
+    hub.settings.telegram_token, hub.settings.notify_chat = "tg", "-100"
+    hub.channels.disk.files[BASE_PATH] = _base_xlsx([
+        ["наб Реки Фонтанки, 52", None, 'ООО "Ромашка"', "8(924) 744-20-00", None, None, None, "А"],
+    ])
+    order = _prepare(fake)
+    order["agent"]["name"] = 'ООО "Ромашка"'
+    order["shipmentAddress"] = ""
+    await _see(hub, fake, order)
+    out = await _move(hub, fake, order)
+    assert out[0].status == "done" and out[0].detail.startswith("COLLECT")
+    assert (await _publish(hub))[0].status == "done"
+    rows = list(load_workbook(BytesIO(_published(hub)))["МЛ"].iter_rows(min_row=2, values_only=True))
+    assert len(rows) == 1 and rows[0][5] == "наб Реки Фонтанки, 52"
+    assert "Без адреса" not in hub.channels.documents[0]["caption"]
+
+
+async def test_api_order_without_address_and_not_in_base_is_kept_with_warning(fake, make_hub):
+    hub = await make_hub(_with_base())
+    hub.settings.telegram_token, hub.settings.notify_chat = "tg", "-100"
+    hub.channels.disk.files[BASE_PATH] = _base_xlsx([["Тихая 3", None, "ИП Другой", "1"]])
+    order = _prepare(fake)
+    order["shipmentAddress"] = ""
+    await _see(hub, fake, order)
+    await _move(hub, fake, order)
+    assert (await _publish(hub))[0].status == "done"
+    rows = list(load_workbook(BytesIO(_published(hub)))["МЛ"].iter_rows(min_row=2, values_only=True))
+    assert len(rows) == 1 and rows[0][7] == "ООО «Ромашка»" and not rows[0][5]
+    assert "Без адреса (1): ООО «Ромашка»" in hub.channels.documents[0]["caption"]
+
+
 async def test_missing_base_fails_and_retries_without_file(fake, make_hub):
     hub = await make_hub(_with_base())
     order = _prepare(fake)
