@@ -18,6 +18,8 @@ _DAYS = 7
 MAPPING_REFRESH = timedelta(hours=12)
 MAPPING_RETRY = timedelta(minutes=30)
 MAPPING_RUNNING = timedelta(hours=2)
+COSTS_EVERY = timedelta(hours=1)
+_costs_at: datetime | None = None
 
 
 def observe_once(settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None) -> str:
@@ -43,6 +45,9 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             if refreshed:
                 lines.append(refreshed)
             lines.append(_safe(settings.pilot_account, lambda: _resume_pilot(settings)))
+            costs = _costs(settings, moment)
+            if costs:
+                lines.append(costs)
     finally:
         store.close()
     backup = settings.database_path.with_name(settings.database_path.name + ".bak")
@@ -95,6 +100,20 @@ def _moment(value) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _costs(settings, moment: datetime, run=None) -> str:
+    """Расходы Ozon раз в час: начисления меняются медленно, лишние запросы к Ozon не нужны."""
+    global _costs_at
+    if _costs_at is not None and moment - _costs_at < COSTS_EVERY:
+        return ""
+    _costs_at = moment
+    if run is None:
+        from ozon_connect.fbs_costs import run_costs as run
+    try:
+        return run(settings, account=settings.pilot_account, moment=moment).strip()
+    except Exception as error:
+        return f"{settings.pilot_account}: расходы не записаны {getattr(error, 'code', None) or type(error).__name__}"
 
 
 def _resume_pilot(settings) -> str:

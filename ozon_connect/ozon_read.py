@@ -66,6 +66,26 @@ def post_fbs_unfulfilled(client_id: str, api_key: str, body: dict) -> dict:
     return _post(client_id, api_key, "/v4/posting/fbs/unfulfilled/list", body)
 
 
+def post_fbs_get(client_id: str, api_key: str, posting_number: str) -> dict:
+    """Только чтение отправления с финансовыми данными."""
+    body = {"posting_number": posting_number, "with": {"financial_data": True}}
+    return _post(client_id, api_key, "/v3/posting/fbs/get", body)
+
+
+def post_accruals(client_id: str, api_key: str, posting_numbers: list[str]) -> dict:
+    """Начисления по отправлениям. Эквайринга здесь нет: он в /v1/finance/accrual/by-day."""
+    return _post(client_id, api_key, "/v1/finance/accrual/postings", {"posting_numbers": posting_numbers})
+
+
+def post_accruals_by_day(client_id: str, api_key: str, day: str, last_id: str = "") -> dict:
+    body = {"date": day, **({"last_id": last_id} if last_id else {})}
+    return _post(client_id, api_key, "/v1/finance/accrual/by-day", body)
+
+
+def post_accrual_types(client_id: str, api_key: str) -> dict:
+    return _post(client_id, api_key, "/v1/finance/accrual/types", {})
+
+
 def _post(client_id: str, api_key: str, path: str, body: dict) -> dict:
     payload = json.dumps(body).encode()
     request = urllib.request.Request(
