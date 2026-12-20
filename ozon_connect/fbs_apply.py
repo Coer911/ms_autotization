@@ -447,7 +447,10 @@ async def _apply(run: _Run, moment: datetime) -> dict:
     # Склад FBS один (К49), отгрузка в минус разрешена: нехватка не держит заказ, резерв ставится, когда товар появился.
     if demand is None and any(reserved.get(ident, 0) < qty for ident, qty in need.items()):
         short = _short(need, await free_stock(run.ms, refs["store"], list(need)), reserved)
-        if not short:
+        if short:
+            # send_alert шлёт код один раз на отправление; повтор нужен, чтобы дослать неотправленное.
+            await run.warn("STOCK", f"{account_id} {number}: свободного остатка мало, заказ без резерва, отгрузка уйдёт в минус")
+        else:
             if not run.writes:
                 return await run.finish("blocked", "reserve", ms_order_id=order_id)
             await _put_positions(run, order_id, lines, reserve=True, state_id="")
