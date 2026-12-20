@@ -244,6 +244,7 @@ class LogisticsSheet(Automation):
         "hours_field": "",
         "phone_field": "",
         "notify_chats": [],
+        "exclude_projects": ["OZON FBS CCR", "OZON FBS RUBY"],
     }
 
     def validate(self) -> None:
@@ -251,6 +252,17 @@ class LogisticsSheet(Automation):
             raise ConfigError(f"{self.name}: нужен state")
         if not isinstance(self.notify_chats, list):
             raise ConfigError(f"{self.name}: notify_chats — список")
+        if not isinstance(self.exclude_projects, list) or any(
+            not isinstance(item, str) for item in self.exclude_projects
+        ):
+            raise ConfigError(f"{self.name}: exclude_projects — список строк")
+
+    def _excluded(self, obj: Entity) -> bool:
+        project = ((obj.raw or {}).get("project") or {}).get("name") or ""
+        current = project.strip().casefold()
+        if not current:
+            return False
+        return any(current == str(name).strip().casefold() for name in self.exclude_projects)
 
     def _target(self, obj: Entity) -> bool:
         current = state_id_of(obj)
@@ -265,6 +277,8 @@ class LogisticsSheet(Automation):
         return state.get("stateType") == "Unsuccessful"
 
     async def wants(self, obj: Entity, event: Event) -> bool:
+        if self._excluded(obj):
+            return False
         if event.action == "DELETE":
             return False
         if event.action == "CREATE" or event.is_new or event.previous_state is None:
@@ -300,10 +314,10 @@ class LogisticsSheet(Automation):
         previous = getattr(ctx, "event", None)
         try:
             async for row in ctx.ms.list(
-                    "customerorder", filter=f"updated>={since}", expand="agent,state",
+                    "customerorder", filter=f"updated>={since}", expand="agent,state,project",
                     order="updated,asc", limit=100):
                 obj = from_api("customerorder", row)
-                if self._cancelled(obj) or not self._target(obj):
+                if self._excluded(obj) or self._cancelled(obj) or not self._target(obj):
                     continue
                 record = _pointer(await ctx.storage.get(_order_key(obj.id)))
                 if record and record.get("status") == "manual":

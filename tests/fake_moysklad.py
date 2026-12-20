@@ -55,6 +55,12 @@ class FakeMoySklad:
         self.http_errors: dict[str, tuple[int, str, int | None]] = {}
         self.exports = 0
         self.throttle_next = 0
+        self.fail_posts: dict[str, int] = {}
+        # создать документ и оборвать соединение до ответа
+        self.drop_after_create: dict[str, int] = {}
+        self.after_create: list = []
+        self.free_stock: dict[tuple[str, str], float] = {}
+        self.positions: dict[str, list[dict]] = {}
         self._clock = 0
         self.add_field("demand", "УПД отправлен", "string")
 
@@ -206,6 +212,13 @@ class FakeMoySklad:
         if m := re.fullmatch(r"entity/\w+/([\w-]+)/audit", path):
             rows = list(self.audit.get(m.group(1), []))
             return httpx.Response(200, json={"meta": {"size": len(rows)}, "rows": rows})
+        if path == "report/stock/bystore/current":
+            stock_type = q.get("stockType", "freeStock")
+            rows = [
+                {"assortmentId": assortment, "storeId": store, stock_type: qty}
+                for (assortment, store), qty in self.free_stock.items()
+            ]
+            return httpx.Response(200, json=rows)
         if path == "entity/webhook":
             if method == "POST":
                 hook = {"id": str(uuid.uuid4()), "enabled": True, **body}
@@ -219,13 +232,86 @@ class FakeMoySklad:
             return httpx.Response(302, headers={
                 "Location": "https://files.moysklad.example/" + path.split("/", 1)[1]})
         if m := re.fullmatch(r"entity/(\w+)", path):
+            if method == "POST" and m.group(1) in self.db:
+                return self.create_doc(m.group(1), body or {})
             if m.group(1) in self.db:
                 return self.listing(m.group(1), q)
+        if m := re.fullmatch(r"entity/(customerorder|demand)/([\w-]+)/positions/([\w-]+)", path):
+            row = next((r for r in self.positions.get(m.group(2), []) if r["id"] == m.group(3)), None)
+            if row is None:
+                return error(404, "нет позиции")
+            if method == "PUT":
+                row.update({k: v for k, v in (body or {}).items() if k in ("quantity", "price", "reserve", "assortment")})
+            return httpx.Response(200, json=row)
+        if m := re.fullmatch(r"entity/(customerorder|demand)/([\w-]+)/positions", path):
+            if m.group(2) not in self.db[m.group(1)]:
+                return error(404, "нет документа")
+            rows = self.positions.get(m.group(2), [])
+            return httpx.Response(200, json={"meta": {
+                "href": f"{BASE}/{path}", "type": f"{m.group(1)}position", "size": len(rows),
+                "limit": 1000, "offset": 0}, "rows": rows})
         if m := re.fullmatch(r"entity/(\w+)/([\w-]+)(?:/(export|publication))?", path):
             t, id_, sub = m.groups()
             if t in self.db:
                 return self.one(method, t, id_, sub, body)
         return error(404, f"нет такого ресурса {path}")
+
+    def create_doc(self, type_: str, body: dict) -> httpx.Response:
+        if self.fail_posts.get(type_, 0) > 0:
+            self.fail_posts[type_] -= 1
+            return error(500, "обрыв соединения")
+        id_ = str(uuid.uuid4())
+        doc = {
+            **meta(type_, id_),
+            "id": id_,
+            "name": body.get("name", ""),
+            "externalCode": body.get("externalCode", ""),
+            "applicable": body.get("applicable", True),
+            "description": body.get("description", ""),
+            "organization": body.get("organization"),
+            "agent": body.get("agent"),
+            "store": body.get("store"),
+            "project": body.get("project"),
+            "contract": body.get("contract"),
+            "salesChannel": body.get("salesChannel"),
+            "customerOrder": body.get("customerOrder"),
+            "updated": self.tick(),
+            "attributes": [],
+        }
+        if "state" in body:
+            href = body["state"]["meta"]["href"]
+            st = next((s for s in self.states.get(type_, []) if s["meta"]["href"] == href), None)
+            if st is None:
+                return error(412, "неизвестный статус")
+            doc["state"] = {"meta": st["meta"], "name": st["name"]}
+        self.db[type_][id_] = doc
+        self.set_positions(type_, id_, body.get("positions") or [])
+        for hook in list(self.after_create):
+            hook(type_, doc)
+        if self.drop_after_create.get(type_, 0) > 0:
+            self.drop_after_create[type_] -= 1
+            raise httpx.ReadError("соединение оборвано после создания")
+        return httpx.Response(200, json=doc)
+
+    def set_positions(self, type_: str, id_: str, rows: list[dict]) -> None:
+        """Как в API: в документе позиции — MetaArray без rows, сами строки — по /positions."""
+        stored = []
+        for row in rows:
+            pid = str(uuid.uuid4())
+            item = {**meta(f"{type_}position", pid, f"{type_}/{id_}/positions"), "id": pid,
+                    "quantity": row.get("quantity", 0), "price": row.get("price", 0),
+                    "assortment": row.get("assortment")}
+            if type_ == "customerorder":
+                item["reserve"] = row.get("reserve", 0)
+                item["shipped"] = 0
+            stored.append(item)
+        self.positions[id_] = stored
+        self.db[type_][id_]["positions"] = {"meta": {
+            "href": f"{BASE}/entity/{type_}/{id_}/positions", "type": f"{type_}position",
+            "mediaType": "application/json", "size": len(stored), "limit": 1000, "offset": 0}}
+
+    def position_rows(self, id_: str) -> list[dict]:
+        return self.positions.get(id_, [])
 
     def listing(self, t: str, q: dict) -> httpx.Response:
         rows = list(self.db[t].values())
@@ -276,6 +362,11 @@ class FakeMoySklad:
                 return httpx.Response(200, json=pub)
             return httpx.Response(200, json={"rows": pubs})
         if method == "PUT":
+            if body and "positions" in body:
+                self.set_positions(t, id_, body["positions"])
+            for key in ("applicable", "description"):
+                if body and key in body:
+                    obj[key] = body[key]
             if "state" in body:
                 href = body["state"]["meta"]["href"]
                 st = next((s for s in self.states[t] if s["meta"]["href"] == href), None)

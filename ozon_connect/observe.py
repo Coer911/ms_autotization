@@ -1,4 +1,4 @@
-"""Фоновый опрос FBS. Пишет только свою SQLite и наружу ничего не отправляет."""
+"""Фоновый опрос FBS. В МойСклад пишет только открытый кабинет: один номер или отправления с OZON_WRITE_SINCE."""
 
 from __future__ import annotations
 
@@ -35,6 +35,8 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             lines.append(_safe(account.id, lambda account=account: reconcile_unfulfilled(
                 store, account, moment, unfulfilled_poster,
             )))
+        if settings.external_writes_allowed:
+            lines.append(_safe(settings.pilot_account, lambda: _resume_pilot(settings)))
     finally:
         store.close()
     backup = settings.database_path.with_name(settings.database_path.name + ".bak")
@@ -54,6 +56,12 @@ def observe_loop(settings, stop: threading.Event, interval: int = INTERVAL) -> N
             log.exception("цикл наблюдения не прошёл и будет повторён")
         if stop.wait(interval):
             return
+
+
+def _resume_pilot(settings) -> str:
+    from ozon_connect.fbs_apply import run_apply
+
+    return run_apply(settings, account=settings.pilot_account).strip()
 
 
 def _safe(account_id: str, action) -> str:
