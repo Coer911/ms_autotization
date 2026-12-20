@@ -207,6 +207,24 @@ CREATE TABLE IF NOT EXISTS ms_directory (
     )),
     CHECK (status IN ('matched', 'missing', 'ambiguous'))
 );
+CREATE TABLE IF NOT EXISTS fbo_postings (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    status TEXT NOT NULL,
+    in_process_at TEXT NOT NULL,
+    lines_json TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    ms_order_id TEXT NOT NULL DEFAULT '',
+    ms_demand_id TEXT NOT NULL DEFAULT '',
+    applied_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account_id, posting_number)
+);
+CREATE TABLE IF NOT EXISTS fbo_window (
+    account_id TEXT PRIMARY KEY COLLATE BINARY,
+    since_read TEXT NOT NULL
+);
 """
 
 
@@ -279,7 +297,7 @@ class Store:
         _widen_directory(self.conn)
         self.conn.executemany(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-            ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory")),
+            ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory"), (5, "fbo-postings")),
         )
         self.conn.commit()
         own_db_files(path)
@@ -784,6 +802,57 @@ class Store:
             "SELECT * FROM ms_directory WHERE account_id = ? ORDER BY role, name",
             (account_id,),
         ).fetchall()
+
+    def save_fbo(self, account_id: str, row: dict, observed_at: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO fbo_postings (account_id, posting_number, status, in_process_at, lines_json, observed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (account_id, posting_number) DO UPDATE SET
+                status = excluded.status,
+                in_process_at = excluded.in_process_at,
+                lines_json = excluded.lines_json,
+                observed_at = excluded.observed_at
+            """,
+            (account_id, row["posting_number"], row["status"], row["in_process_at"], row["lines_json"], observed_at),
+        )
+        self.conn.commit()
+
+    def fbo_since_read(self, account_id: str) -> str:
+        row = self.conn.execute("SELECT since_read FROM fbo_window WHERE account_id = ?", (account_id,)).fetchone()
+        return row["since_read"] if row else ""
+
+    def set_fbo_since_read(self, account_id: str, since: str) -> None:
+        self.conn.execute(
+            "INSERT INTO fbo_window (account_id, since_read) VALUES (?, ?) "
+            "ON CONFLICT (account_id) DO UPDATE SET since_read = excluded.since_read",
+            (account_id, since),
+        )
+        self.conn.commit()
+
+    def fbo_postings(self, account_id: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM fbo_postings WHERE account_id = ? ORDER BY in_process_at, posting_number",
+            (account_id,),
+        ).fetchall()
+
+    def save_fbo_result(self, account_id: str, posting_number: str, result: dict, now: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE fbo_postings SET phase = ?, detail = ?,
+                ms_order_id = CASE WHEN ? <> '' THEN ? ELSE ms_order_id END,
+                ms_demand_id = CASE WHEN ? <> '' THEN ? ELSE ms_demand_id END,
+                applied_at = ?
+            WHERE account_id = ? AND posting_number = ?
+            """,
+            (
+                result["phase"], result["detail"],
+                result.get("ms_order_id", ""), result.get("ms_order_id", ""),
+                result.get("ms_demand_id", ""), result.get("ms_demand_id", ""),
+                now, account_id, posting_number,
+            ),
+        )
+        self.conn.commit()
 
 
 def backup_file(source: Path, dest: Path) -> None:

@@ -46,10 +46,17 @@ class Route:
     counterparty: str = ""
     contract: str = ""
     sales_channel: str = ""
+    fbo_project: str = ""
+    fbo_store: str = ""
+    fbo_sales_channel: str = ""
 
     @property
     def ready(self) -> bool:
         return bool(self.organization and self.project and self.store)
+
+    @property
+    def fbo_ready(self) -> bool:
+        return bool(self.organization and self.counterparty and self.fbo_project and self.fbo_store)
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,16 @@ class Settings:
     write_since: str = ""
     alert_telegram_token: str = ""
     alert_telegram_chat: str = ""
+    fbo_since: str = ""
+
+    @property
+    def fbo_writes_allowed(self) -> bool:
+        """FBO пишет в МойСклад только без сухого прогона и только отправления с OZON_FBO_SINCE."""
+        return bool(self.fbo_enabled and not self.dry_run and _since(self.fbo_since))
+
+    def fbo_open(self, in_process_at: str) -> bool:
+        since, taken = _since(self.fbo_since), _since(in_process_at)
+        return since is not None and taken is not None and taken >= since
 
     @property
     def external_writes_allowed(self) -> bool:
@@ -135,6 +152,7 @@ def load_settings() -> Settings:
         write_since=_checked_since(os.environ.get("OZON_WRITE_SINCE", "").strip()),
         alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
         alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
+        fbo_since=_checked_since(os.environ.get("OZON_FBO_SINCE", "").strip(), "OZON_FBO_SINCE"),
     )
 
 
@@ -149,9 +167,9 @@ def _since(value: str) -> datetime | None:
     return moment if moment.tzinfo is not None else None
 
 
-def _checked_since(value: str) -> str:
+def _checked_since(value: str, name: str = "OZON_WRITE_SINCE") -> str:
     if value and _since(value) is None:
-        raise OzonError("OZON_WRITE_SINCE: ISO-время с поясом, например 2026-12-21T00:00:00+03:00", "BAD_SINCE")
+        raise OzonError(f"{name}: ISO-время с поясом, например 2026-12-21T00:00:00+03:00", "BAD_SINCE")
     return value
 
 
@@ -214,4 +232,7 @@ def _route(suffix: str) -> Route:
         counterparty=_clean_label(os.environ.get(prefix + "COUNTERPARTY", ""), "контрагент"),
         contract=_clean_label(os.environ.get(prefix + "CONTRACT", ""), "договор"),
         sales_channel=_clean_label(os.environ.get(prefix + "SALES_CHANNEL", ""), "канал продаж"),
+        fbo_project=_clean_label(os.environ.get(prefix + "FBO_PROJECT", ""), "проект FBO"),
+        fbo_store=_clean_label(os.environ.get(prefix + "FBO_STORE", ""), "склад FBO"),
+        fbo_sales_channel=_clean_label(os.environ.get(prefix + "FBO_SALES_CHANNEL", ""), "канал продаж FBO"),
     )

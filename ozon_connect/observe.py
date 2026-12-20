@@ -22,7 +22,9 @@ COSTS_EVERY = timedelta(hours=1)
 _costs_at: datetime | None = None
 
 
-def observe_once(settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None) -> str:
+def observe_once(
+    settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None, fbo_poster=None,
+) -> str:
     moment = moment or datetime.now(UTC)
     lines: list[str] = []
     store = Store(settings.database_path)
@@ -33,7 +35,7 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             lines.append(f"справочник МойСклад: {getattr(error, 'code', None) or type(error).__name__}")
         if not settings.accounts:
             lines.append("кабинетов нет, Seller API не вызывался")
-        for account in settings.accounts:
+        for account in settings.accounts if settings.fbs_enabled else ():
             lines.append(_safe(account.id, lambda account=account: pull_account(
                 store, account, _DAYS, moment, list_poster,
             )))
@@ -48,6 +50,21 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
             costs = _costs(settings, moment)
             if costs:
                 lines.append(costs)
+        if settings.fbo_enabled:
+            from ozon_connect.fbo import fbo_accounts, fbo_once
+
+            if settings.fbo_writes_allowed:
+                for item in fbo_accounts(settings):
+                    if settings.external_writes_allowed and item.id == settings.pilot_account:
+                        continue
+                    refreshed = _refresh_mapping(settings, store, moment, account=item.id)
+                    if refreshed:
+                        lines.append(refreshed)
+
+            try:
+                lines.extend(fbo_once(settings, store, moment, fbo_poster, ms))
+            except Exception as error:
+                lines.append(f"FBO: сбой {getattr(error, 'code', None) or type(error).__name__}")
     finally:
         store.close()
     backup = settings.database_path.with_name(settings.database_path.name + ".bak")
@@ -69,10 +86,10 @@ def observe_loop(settings, stop: threading.Event, interval: int = INTERVAL) -> N
             return
 
 
-def _refresh_mapping(settings, store, moment: datetime, execute=None) -> str:
+def _refresh_mapping(settings, store, moment: datetime, execute=None, account: str = "") -> str:
     """Исполнитель не пишет по карте старше суток, поэтому кабинет с открытой записью
     перечитывает её раз в 12 часов; после неудачи повтор не чаще раза в 30 минут."""
-    account = settings.pilot_account
+    account = account or settings.pilot_account
     latest = store.latest_run(account)
     if latest is not None:
         if latest["status"] == "complete":

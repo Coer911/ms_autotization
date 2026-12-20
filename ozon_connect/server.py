@@ -23,7 +23,8 @@ def ready_body(settings: Settings) -> dict:
         "external_writes": "pilot" if settings.external_writes_allowed else "blocked",
         "catalog_import": "off",
         "database": "not_opened",
-        "observer": "fbs-5m" if settings.fbs_enabled else "off",
+        "observer": "fbs-5m" if settings.fbs_enabled else ("fbo-5m" if settings.fbo_enabled else "off"),
+        "fbo_writes": "on" if settings.fbo_writes_allowed else "blocked",
         "accounts": [account.id for account in settings.accounts],
     }
 
@@ -38,7 +39,7 @@ def serve(settings: Settings, host: str | None = None) -> None:
 
     stop = threading.Event()
     worker = None
-    if settings.fbs_enabled:
+    if settings.fbs_enabled or settings.fbo_enabled:
         worker = threading.Thread(
             target=observe_loop,
             args=(settings, stop, INTERVAL),

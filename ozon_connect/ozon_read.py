@@ -66,6 +66,11 @@ def post_fbs_unfulfilled(client_id: str, api_key: str, body: dict) -> dict:
     return _post(client_id, api_key, "/v4/posting/fbs/unfulfilled/list", body)
 
 
+def post_fbo_list(client_id: str, api_key: str, body: dict) -> dict:
+    """Только POST /v3/posting/fbo/list. v2 с 31.08.2026 отключён."""
+    return _post(client_id, api_key, "/v3/posting/fbo/list", body)
+
+
 def post_fbs_get(client_id: str, api_key: str, posting_number: str) -> dict:
     """Только чтение отправления: финансы, аналитика (оплата, регион) и штрихкоды наклейки."""
     body = {"posting_number": posting_number, "with": {"financial_data": True, "analytics_data": True, "barcodes": True}}

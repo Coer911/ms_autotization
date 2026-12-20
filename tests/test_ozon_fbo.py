@@ -1,0 +1,361 @@
+"""FBO → МойСклад. Сеть не используется: Ozon подменён функцией, МойСклад поддельный."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
+
+from hub.moysklad.client import MoySklad
+from ozon_connect.fbo import apply_account, fbo_code, fbo_once, pull_fbo
+from ozon_connect.mapping import Link
+from ozon_connect.settings import Account, Route, Settings
+from ozon_connect.store import Store
+from tests.fake_moysklad import FakeMoySklad, meta
+
+NOW = "2026-12-20T12:00:00Z"
+MOMENT = datetime(2026, 12, 20, 12, tzinfo=UTC)
+ORG = "11111111-1111-1111-1111-111111111111"
+PROJECT = "22222222-2222-2222-2222-222222222222"
+STORE_ID = "33333333-3333-3333-3333-333333333333"
+AGENT = "44444444-4444-4444-4444-444444444444"
+CHANNEL = "66666666-6666-6666-6666-666666666666"
+PRODUCT = "77777777-7777-7777-7777-777777777777"
+NUMBER = "500-1-1"
+ROUTE = Route(
+    organization="ИП Краснояров Данил Сергеевич",
+    project="OZON FBS CCR",
+    store="К 49 (СКЛАД ГОТОВАЯ ПРОДУКЦИЯ)",
+    counterparty='ООО "ИНТЕРНЕТ РЕШЕНИЯ" ПЕРЕМЕЩНИЕ  $',
+    fbo_project="OZON FBO CCR",
+    fbo_store="CCR FBO / склад для всех перемещений",
+    fbo_sales_channel="FBO OZON CCR",
+)
+
+
+def _settings(path, *, dry_run=False, since="2026-12-01T00:00:00+03:00") -> Settings:
+    return Settings(
+        database_path=path, dry_run=dry_run, fbs_enabled=False, fbo_enabled=True,
+        moysklad_token="", moysklad_rps=None,
+        accounts=(Account("CCR", "client", "key", ROUTE),), port=8080, fbo_since=since,
+    )
+
+
+def _posting(status: str, number: str = NUMBER, at: str = "2026-12-10T10:00:00Z") -> dict:
+    return {
+        "posting_number": number,
+        "status": status,
+        "in_process_at": at,
+        "products": [{
+            "offer_id": "ART-1", "sku": 9, "quantity": 2, "name": "Кофе",
+            "price": {"amount": "450.50", "currency": "RUB"},
+        }],
+    }
+
+
+def _poster(*postings):
+    def post(body):
+        assert body["filter"]["since"] < body["filter"]["to"]
+        assert body["with"]["financial_data"] is False
+        found = [p for p in postings if body["filter"]["since"] <= p["in_process_at"] < body["filter"]["to"]]
+        return {"postings": found, "has_next": False, "cursor": ""}
+    return post
+
+
+def _fake() -> FakeMoySklad:
+    fake = FakeMoySklad()
+    ident = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    fake.states["customerorder"].append({
+        **meta("state", ident, "customerorder/metadata/states"),
+        "id": ident, "name": "ДОСТАВЛЕН / ВЫПОЛНЕН", "stateType": "Regular", "color": 1,
+    })
+    return fake
+
+
+def _store(tmp_path) -> Store:
+    store = Store(tmp_path / "ozon.sqlite3")
+    link = Link(
+        offer_id="ART-1", ozon_product_id="1", ozon_skus=(), ms_id=PRODUCT, ms_type="product",
+        ms_article="ART-1", status="matched", reason=None, candidates=(),
+        created_at=NOW, last_verified_at=NOW,
+    )
+    store.publish("CCR", store.begin_run("CCR", NOW), [link], [], NOW)
+    rows = [
+        ("organization", ROUTE.organization, ORG),
+        ("project", ROUTE.fbo_project, PROJECT),
+        ("store", ROUTE.fbo_store, STORE_ID),
+        ("counterparty", ROUTE.counterparty, AGENT),
+        ("saleschannel", ROUTE.fbo_sales_channel, CHANNEL),
+    ]
+    store.save_directory([
+        {"account_id": "CCR", "role": r, "name": n, "uuid": u, "status": "matched", "checked_at": NOW}
+        for r, n, u in rows
+    ])
+    return store
+
+
+def _pass(settings, store, fake, *postings) -> list[dict]:
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(*postings), since=settings.fbo_since)
+
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, NOW)
+        finally:
+            await ms.close()
+
+    return asyncio.run(go())
+
+
+def _posts(fake) -> list[str]:
+    return [path for method, path in fake.calls if method in ("POST", "PUT")]
+
+
+def test_dry_run_reads_but_never_writes(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", dry_run=True)
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert [(r["phase"], r["detail"]) for r in result] == [("dry_run", "create_order")]
+    assert _posts(fake) == []
+
+
+def test_new_posting_creates_order_with_reserve_on_fbo_store(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    result = _pass(settings, store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done" and result[0]["detail"] == "order"
+    order = fake.db["customerorder"][result[0]["ms_order_id"]]
+    assert order["name"] == NUMBER
+    assert order["externalCode"] == fbo_code("CCR", NUMBER)
+    assert order["store"]["meta"]["href"].endswith(STORE_ID)
+    assert order["project"]["meta"]["href"].endswith(PROJECT)
+    assert order["salesChannel"]["meta"]["href"].endswith(CHANNEL)
+    [position] = fake.position_rows(order["id"])
+    assert (position["quantity"], position["reserve"], position["price"]) == (2, 2, 45050)
+    assert fake.db["demand"] == {}
+
+
+def test_delivered_creates_demand_once(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    _pass(settings, store, fake, _posting("delivering"))
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "demand"
+    [demand] = fake.db["demand"].values()
+    assert demand["customerOrder"]["meta"]["href"].endswith(result[0]["ms_order_id"])
+    assert demand["store"]["meta"]["href"].endswith(STORE_ID)
+    assert demand["applicable"] is True
+    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == "ДОСТАВЛЕН / ВЫПОЛНЕН"
+    assert _pass(settings, store, fake, _posting("delivered")) == []
+    assert len(fake.db["customerorder"]) == 1 and len(fake.db["demand"]) == 1
+
+
+def test_first_seen_delivered_gets_order_and_demand(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "demand"
+    assert len(fake.db["customerorder"]) == 1 and len(fake.db["demand"]) == 1
+
+
+def test_cancel_releases_reserve(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("done", "cancelled")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["demand"] == {}
+
+
+def test_cancel_without_order_creates_nothing(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("cancelled"))
+    assert result[0]["phase"] == "skip"
+    assert _posts(fake) == []
+
+
+def test_postings_before_since_are_left_alone(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    old = _posting("delivered", "400-1-1", "2026-11-25T10:00:00Z")
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, old)
+    assert result == [] and _posts(fake) == []
+
+
+def test_without_since_nothing_is_written(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", since="")
+    assert settings.fbo_writes_allowed is False
+    assert _pass(settings, store, fake, _posting("delivered")) == []
+    assert _posts(fake) == []
+
+
+def test_unmapped_article_blocks(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    posting = _posting("delivered")
+    posting["products"][0]["offer_id"] = "NEW-9"
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, posting)
+    assert (result[0]["phase"], result[0]["detail"]) == ("blocked", "unmapped:NEW-9")
+    assert _posts(fake) == []
+
+
+def test_missing_fbo_store_in_directory_blocks(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    store.conn.execute("DELETE FROM ms_directory WHERE role = 'store'")
+    store.conn.commit()
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "directory:store"
+    assert _posts(fake) == []
+
+
+def test_dropped_connection_after_create_does_not_duplicate(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    fake.drop_after_create["customerorder"] = 1
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"
+    assert len(fake.db["customerorder"]) == 1
+
+
+def test_failed_post_retries_next_pass(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    fake.fail_posts["customerorder"] = 1
+    assert _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["phase"] == "failed"
+    assert _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["phase"] == "done"
+    assert len(fake.db["customerorder"]) == 1
+
+
+def test_fbo_once_skips_account_without_fbo_route(tmp_path):
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    settings = replace(settings, accounts=(Account("CCR", "c", "k", replace(ROUTE, fbo_store="")),))
+    store = Store(tmp_path / "ozon.sqlite3")
+    assert fbo_once(settings, store, MOMENT, poster=_poster()) == ["FBO: нет кабинета с маршрутом FBO"]
+
+
+def test_settings_read_fbo_route(monkeypatch):
+    from ozon_connect.settings import load_settings
+    from tests.test_ozon_connect import _clear
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("OZON_FBO_ENABLED", "1")
+    monkeypatch.setenv("OZON_DRY_RUN", "0")
+    monkeypatch.setenv("OZON_FBO_SINCE", "2026-12-21T00:00:00+03:00")
+    monkeypatch.setenv("OZON_ACCOUNTS", "CCR")
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_CLIENT_ID", "c")
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_API_KEY", "k")
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_ORGANIZATION", ROUTE.organization)
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_COUNTERPARTY", ROUTE.counterparty)
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_FBO_PROJECT", ROUTE.fbo_project)
+    monkeypatch.setenv("OZON_ACCOUNT_CCR_FBO_STORE", ROUTE.fbo_store)
+    settings = load_settings()
+    assert settings.accounts[0].route.fbo_ready
+    assert settings.fbo_writes_allowed
+    assert settings.fbo_open("2026-12-21T09:00:00+03:00")
+    assert not settings.fbo_open("2026-12-20T23:59:00+03:00")
+
+
+def test_missing_delivered_state_holds_after_demand(tmp_path):
+    fake, store = FakeMoySklad(), _store(tmp_path)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "state_missing")
+    assert len(fake.db["demand"]) == 1
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert len(fake.db["demand"]) == 1
+
+
+def test_open_posting_older_than_30_days_is_still_reread(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", since="2026-10-01T00:00:00+03:00")
+    old = _posting("delivering", at="2026-10-05T10:00:00Z")
+    _pass(settings, store, fake, old)
+    old["status"] = "delivered"
+    result = _pass(settings, store, fake, old)
+    assert result[0]["detail"] == "demand"
+
+
+def test_first_pass_reads_from_since(tmp_path):
+    store = _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3", since="2026-10-01T00:00:00+03:00")
+    count = pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("delivered", at="2026-10-05T10:00:00Z")),
+                     since=settings.fbo_since)
+    assert count == 1
+
+
+def test_busy_lease_skips_posting(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    store.take_lease("CCR", "fbo:" + NUMBER, "other", NOW, "2026-12-20T12:10:00Z")
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert result == [{"posting_number": NUMBER, "phase": "busy", "detail": "lease"}]
+    assert _posts(fake) == []
+
+
+def test_stale_article_map_blocks_writes(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("delivered")))
+
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, "2026-12-22T12:00:00Z")
+        finally:
+            await ms.close()
+
+    assert asyncio.run(go())[0]["detail"] == "mapping_stale"
+    assert _posts(fake) == []
+
+
+def test_posting_number_with_filter_syntax_is_rejected(tmp_path):
+    import pytest
+
+    from ozon_connect.errors import OzonError
+    from ozon_connect.fbo import fbo_row
+
+    with pytest.raises(OzonError):
+        fbo_row(_posting("delivered", number="1-1-1;externalCode=x"))
+
+
+def test_v3_quantity_as_string_is_read(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    posting = _posting("awaiting_deliver")
+    posting["products"][0]["quantity"] = "3"
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, posting)
+    [position] = fake.position_rows(result[0]["ms_order_id"])
+    assert position["quantity"] == 3
+
+
+def _apply_at(settings, store, fake, now):
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, now)
+        finally:
+            await ms.close()
+
+    return asyncio.run(go())
+
+
+def test_stale_map_still_releases_reserve_on_cancel(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("cancelled")), since=settings.fbo_since)
+    result = _apply_at(settings, store, fake, "2026-12-22T12:00:00Z")
+    assert result[0]["detail"] == "cancelled"
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+
+
+def test_earlier_since_is_backfilled(tmp_path):
+    store = _store(tmp_path)
+    late = _settings(tmp_path / "ozon.sqlite3", since="2026-12-01T00:00:00+03:00")
+    old = _posting("delivered", "300-1-1", "2026-10-05T10:00:00Z")
+    pull_fbo(store, late.accounts[0], MOMENT, _poster(_posting("delivered"), old), since=late.fbo_since)
+    assert [r["posting_number"] for r in store.fbo_postings("CCR")] == [NUMBER]
+    pull_fbo(store, late.accounts[0], MOMENT, _poster(_posting("delivered"), old), since="2026-10-01T00:00:00+03:00")
+    assert {r["posting_number"] for r in store.fbo_postings("CCR")} == {NUMBER, "300-1-1"}
+
+
+def test_failed_import_does_not_block_with_fresh_map(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    store.fail_run(store.begin_run("CCR", NOW), NOW, "boom")
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"
