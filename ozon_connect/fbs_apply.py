@@ -421,7 +421,7 @@ async def _apply(run: _Run, moment: datetime) -> dict:
             return await run.finish("blocked", "create_order")
         short = _short(need, await free_stock(run.ms, refs["store"], list(need)))
         if short:
-            await run.warn("STOCK", f"{account_id} {number}: свободного остатка мало, заказ без резерва и без отгрузки")
+            await run.warn("STOCK", f"{account_id} {number}: свободного остатка мало, заказ без резерва, отгрузка уйдёт в минус")
         body = _order_body(run, lines, refs, reserve=not short)
         comment = await _comment(run)
         if comment:
@@ -433,8 +433,6 @@ async def _apply(run: _Run, moment: datetime) -> dict:
             await _release(run, order)
             await run.warn("TOPSELLER", f"{account_id} {number}: TopSeller создал заказ параллельно, резерв снят")
             return await run.finish("hold", "topseller_race", ms_order_id=order_id)
-        if short:
-            return await run.finish("hold", "stock_short", ms_order_id=order_id)
 
     positions = await _positions_of(run.ms, "customerorder", order_id)
     if demand is None and held_by_id(positions, "quantity") != {k: float(v) for k, v in need.items()}:
@@ -443,21 +441,17 @@ async def _apply(run: _Run, moment: datetime) -> dict:
         mine = held_by_id(positions, "reserve")
         short = _short(need, await free_stock(run.ms, refs["store"], list(need)), mine)
         await _put_positions(run, order_id, lines, reserve=not short, state_id="")
-        if short:
-            await run.warn("STOCK", f"{account_id} {number}: новое количество без резерва, остатка мало")
-            return await run.finish("hold", "stock_short", ms_order_id=order_id)
         positions = await _positions_of(run.ms, "customerorder", order_id)
 
     reserved = held_by_id(positions, "reserve")
+    # Склад FBS один (К49), отгрузка в минус разрешена: нехватка не держит заказ, резерв ставится, когда товар появился.
     if demand is None and any(reserved.get(ident, 0) < qty for ident, qty in need.items()):
         short = _short(need, await free_stock(run.ms, refs["store"], list(need)), reserved)
-        if short:
-            await run.warn("STOCK", f"{account_id} {number}: резерв неполный, свободного остатка мало")
-            return await run.finish("hold", "stock_short", ms_order_id=order_id)
-        if not run.writes:
-            return await run.finish("blocked", "reserve", ms_order_id=order_id)
-        await _put_positions(run, order_id, lines, reserve=True, state_id="")
-        positions = await _positions_of(run.ms, "customerorder", order_id)
+        if not short:
+            if not run.writes:
+                return await run.finish("blocked", "reserve", ms_order_id=order_id)
+            await _put_positions(run, order_id, lines, reserve=True, state_id="")
+            positions = await _positions_of(run.ms, "customerorder", order_id)
 
     if not demand_due(status, outcome):
         if status != "awaiting_deliver" or _state_id(order) != refs["new_state"]:
@@ -480,12 +474,6 @@ async def _apply(run: _Run, moment: datetime) -> dict:
     else:
         if not run.writes:
             return await run.finish("blocked", "create_demand", ms_order_id=order_id)
-        reserved = held_by_id(positions, "reserve")
-        if any(reserved.get(ident, 0) < qty for ident, qty in need.items()):
-            short = _short(need, await free_stock(run.ms, refs["store"], list(need)), reserved)
-            if short:
-                await run.warn("STOCK", f"{account_id} {number}: отгрузка не создана, остатка мало")
-                return await run.finish("hold", "stock_short", ms_order_id=order_id)
         if await run.foreign("demand"):
             await run.warn("TOPSELLER", f"{account_id} {number}: TopSeller уже создал отгрузку")
             return await run.finish("hold", "topseller_race", ms_order_id=order_id)
