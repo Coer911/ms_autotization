@@ -312,3 +312,46 @@ def _raw(number: str, status: str, substatus: str = "") -> dict:
 
 def json_row(row) -> str:
     return str(tuple(row))
+
+
+def test_mapping_refresh_only_when_old_and_throttled_after_failure(tmp_path):
+    from types import SimpleNamespace
+
+    from ozon_connect.observe import _refresh_mapping
+    from ozon_connect.store import Store
+
+    store = Store(tmp_path / "ozon.sqlite3")
+    settings = SimpleNamespace(pilot_account="CCR")
+    calls = []
+
+    def execute(_settings, account):
+        calls.append(account)
+        return {}, 0
+
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
+    try:
+        assert _refresh_mapping(settings, store, now, execute) == "CCR: карта обновлена"
+        store.conn.execute(
+            "INSERT INTO import_runs (account_id, started_at, finished_at, status) VALUES ('CCR', ?, ?, 'complete')",
+            ("2026-12-21T05:00:00+00:00", "2026-12-21T05:10:00+00:00"),
+        )
+        assert _refresh_mapping(settings, store, now, execute) == ""
+        late = datetime(2026, 12, 21, 17, 11, tzinfo=UTC)
+        assert _refresh_mapping(settings, store, late, execute) == "CCR: карта обновлена"
+        store.conn.execute(
+            "INSERT INTO import_runs (account_id, started_at, status, reason) VALUES ('CCR', ?, 'incomplete', 'x')",
+            ("2026-12-21T17:00:00+00:00",),
+        )
+        assert _refresh_mapping(settings, store, late, execute) == ""
+    finally:
+        store.close()
+    assert calls == ["CCR", "CCR"]
+
+    def broken(_settings, account):
+        raise OzonError("нет", "MOYSKLAD_TOKEN")
+
+    store = Store(tmp_path / "other.sqlite3")
+    try:
+        assert _refresh_mapping(settings, store, now, broken) == "CCR: карта не обновлена MOYSKLAD_TOKEN"
+    finally:
+        store.close()
