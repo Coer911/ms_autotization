@@ -2,7 +2,7 @@
 
 Товар FBO лежит на складе Ozon, поэтому сборки и промежуточных статусов нет.
 Новое отправление даёт заказ с резервом на складе FBO из маршрута кабинета.
-Ozon отдал delivered — по заказу создаётся проведённая отгрузка.
+Ozon отдал delivered — по заказу создаётся проведённая отгрузка, заказ получает «ДОСТАВЛЕН / ВЫПОЛНЕН».
 Отмена до доставки снимает резерв. Отмену после отгрузки не трогаем.
 
 Наш документ узнаётся по externalCode ozon-fbo-<кабинет>-<номер>. После обрыва POST
@@ -35,6 +35,7 @@ from ozon_connect.store import Store
 DAYS = 30
 CANCELLED = frozenset({"cancelled"})
 DELIVERED = "delivered"
+DELIVERED_STATE = "ДОСТАВЛЕН / ВЫПОЛНЕН"
 
 
 def fbo_code(account_id: str, posting_number: str) -> str:
@@ -221,13 +222,23 @@ async def apply_fbo(settings, account, posting: dict, refs: dict, lines: list[di
     if demand is not None:
         if _href_id(demand.get("customerOrder")) != order_id:
             return result("hold", "demand_wrong_order", order_id, demand_id)
+    elif not writes:
+        return result("dry_run", "create_demand", order_id)
+    else:
+        body = _body(code, number, refs, lines, reserve=None)
+        body["customerOrder"] = _ref("customerorder", order_id)
+        demand_id = (await _create(ms, "demand", body))["id"]
+    order = await ms.get(f"entity/customerorder/{order_id}")
+    if ((order.get("state") or {}).get("name") or "") == DELIVERED_STATE:
         return result("done", "demand", order_id, demand_id)
     if not writes:
-        return result("dry_run", "create_demand", order_id)
-    body = _body(code, number, refs, lines, reserve=None)
-    body["customerOrder"] = _ref("customerorder", order_id)
-    demand = await _create(ms, "demand", body)
-    return result("done", "demand", order_id, demand["id"])
+        return result("dry_run", "set_state", order_id, demand_id)
+    meta = await ms.metadata("customerorder")
+    states = [row for row in (meta.get("states") or []) if row.get("name") == DELIVERED_STATE]
+    if len(states) != 1:
+        return result("hold", "state_missing", order_id, demand_id)
+    await ms.put(f"entity/customerorder/{order_id}", {"state": {"meta": states[0]["meta"]}})
+    return result("done", "demand", order_id, demand_id)
 
 
 async def apply_account(settings, store: Store, account, ms, now: str) -> list[dict]:
