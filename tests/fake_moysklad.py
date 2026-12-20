@@ -200,6 +200,8 @@ class FakeMoySklad:
                 for i, n in enumerate(names)]})
         if m := re.fullmatch(r"entity/(\w+)/metadata/attributes", path):
             if method == "POST":
+                if isinstance(body, list):
+                    return httpx.Response(200, json=[self.add_field(m.group(1), b["name"], b["type"]) for b in body])
                 return httpx.Response(200, json=self.add_field(m.group(1), body["name"], body["type"]))
             rows = self.attributes[m.group(1)]
             return httpx.Response(200, json={"meta": {"size": len(rows)}, "rows": rows})
@@ -364,7 +366,7 @@ class FakeMoySklad:
         if method == "PUT":
             if body and "positions" in body:
                 self.set_positions(t, id_, body["positions"])
-            for key in ("applicable", "description"):
+            for key in ("applicable", "description", "overhead"):
                 if body and key in body:
                     obj[key] = body[key]
             if "state" in body:
