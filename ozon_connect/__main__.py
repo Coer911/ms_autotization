@@ -52,6 +52,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     audit_parser.add_argument("--account", default="")
     audit_parser.add_argument("--limit", type=int, default=40)
+    costs_parser = sub.add_parser("fbs-costs", help="записать расходы Ozon в доп. поля заказа и накладные отгрузки")
+    costs_parser.add_argument("--account", default="")
+    sub.add_parser("fbs-cost-fields", help="создать в заказе поля расходов Ozon (права администратора)")
     compare_parser = sub.add_parser("fbs-compare", help="сверить снимок с файлом TopSeller, без сети")
     compare_parser.add_argument("file")
     compare_parser.add_argument("--account", default="")
@@ -122,6 +125,16 @@ def _dispatch(settings, args) -> int:
         from ozon_connect.fbs_apply import run_ms_audit
 
         print(run_ms_audit(settings, account=args.account or None, limit=args.limit), end="")
+        return 0
+    if args.cmd == "fbs-costs":
+        from ozon_connect.fbs_costs import run_costs
+
+        print(run_costs(settings, account=args.account or None), end="")
+        return 0
+    if args.cmd == "fbs-cost-fields":
+        from ozon_connect.fbs_costs import run_ensure_fields
+
+        print(run_ensure_fields(settings), end="")
         return 0
     if args.cmd == "fbs-compare":
         from ozon_connect.report import load_compare_file, run_compare

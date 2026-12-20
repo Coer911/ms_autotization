@@ -148,6 +148,31 @@ CREATE TABLE IF NOT EXISTS fbs_apply (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (account_id, posting_number)
 );
+CREATE TABLE IF NOT EXISTS fbs_costs (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    posting_number TEXT NOT NULL COLLATE BINARY,
+    source TEXT NOT NULL,
+    commission TEXT NOT NULL,
+    logistics TEXT NOT NULL,
+    acquiring TEXT NOT NULL,
+    other TEXT NOT NULL,
+    written_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, posting_number),
+    CHECK (source IN ('estimate', 'actual'))
+);
+CREATE TABLE IF NOT EXISTS fbs_acquiring (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    accrual_id TEXT NOT NULL,
+    unit_number TEXT NOT NULL COLLATE BINARY,
+    amount TEXT NOT NULL,
+    PRIMARY KEY (account_id, accrual_id)
+);
+CREATE TABLE IF NOT EXISTS fbs_accrual_days (
+    account_id TEXT NOT NULL COLLATE BINARY,
+    day TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, day)
+);
 CREATE TABLE IF NOT EXISTS fbs_seen (
     event_key TEXT PRIMARY KEY COLLATE BINARY,
     seen_at TEXT NOT NULL
@@ -289,6 +314,17 @@ class Store:
             """
             SELECT * FROM import_runs
             WHERE account_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (account_id,),
+        ).fetchone()
+
+    def latest_complete_run(self, account_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            """
+            SELECT * FROM import_runs
+            WHERE account_id = ? AND status = 'complete'
             ORDER BY id DESC
             LIMIT 1
             """,
@@ -629,6 +665,53 @@ class Store:
         except Exception:
             self.conn.rollback()
             raise
+
+    def costs_row(self, account_id: str, posting_number: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM fbs_costs WHERE account_id = ? AND posting_number = ?",
+            (account_id, posting_number),
+        ).fetchone()
+
+    def save_costs(self, account_id: str, posting_number: str, source: str, values: dict, written_at: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO fbs_costs (account_id, posting_number, source, commission, logistics, acquiring, other, written_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (account_id, posting_number) DO UPDATE SET
+                source = excluded.source, commission = excluded.commission, logistics = excluded.logistics,
+                acquiring = excluded.acquiring, other = excluded.other, written_at = excluded.written_at
+            """,
+            (account_id, posting_number, source, str(values["commission"]), str(values["logistics"]),
+             str(values["acquiring"]), str(values["other"]), written_at),
+        )
+        self.conn.commit()
+
+    def day_fetched(self, account_id: str, day: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM fbs_accrual_days WHERE account_id = ? AND day = ?", (account_id, day),
+        ).fetchone() is not None
+
+    def save_acquiring(self, account_id: str, rows: list[tuple[str, str, str]], day: str, settled: bool, now: str) -> None:
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO fbs_acquiring (account_id, accrual_id, unit_number, amount) VALUES (?, ?, ?, ?)
+                ON CONFLICT (account_id, accrual_id) DO UPDATE SET unit_number = excluded.unit_number, amount = excluded.amount
+                """,
+                [(account_id, accrual_id, unit, amount) for accrual_id, unit, amount in rows],
+            )
+            if settled:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO fbs_accrual_days (account_id, day, fetched_at) VALUES (?, ?, ?)",
+                    (account_id, day, now),
+                )
+
+    def acquiring_for(self, account_id: str, units: tuple[str, ...]) -> list[str]:
+        marks = ",".join("?" for _ in units)
+        return [row["amount"] for row in self.conn.execute(
+            f"SELECT amount FROM fbs_acquiring WHERE account_id = ? AND unit_number IN ({marks})",
+            (account_id, *units),
+        )]
 
     def apply_row(self, account_id: str, posting_number: str) -> sqlite3.Row | None:
         return self.conn.execute(
