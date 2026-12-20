@@ -11,7 +11,7 @@ import httpx
 
 from hub.moysklad.client import MoySklad
 from ozon_connect.alerts import RedactSecrets, install_redaction, send_alert
-from ozon_connect.fbs_apply import apply_posting, mark_loss, need_by_id, order_comment
+from ozon_connect.fbs_apply import COMMENT_MAX, apply_posting, mark_loss, need_by_id, order_comment
 from ozon_connect.fbs_events import poll_row, seal
 from ozon_connect.fbs_policy import (
     ASSEMBLED_STATE,
@@ -801,3 +801,13 @@ def _prepare_dir(tmp_path, name, fake):
     folder = tmp_path / name
     folder.mkdir()
     return _prepare(folder, fake)
+
+
+def test_long_comment_drops_items_not_tail_and_leaves_room_for_loss():
+    posting = {**LIVE_POSTING, "products": [
+        {"offer_id": f"ART-{i}", "name": "Ч" * 300, "price": "1", "quantity": 1} for i in range(20)
+    ]}
+    text = order_comment("CCR", "1-1-1", posting)
+    assert len(text) <= COMMENT_MAX
+    assert "ещё товаров:" in text and text.endswith("юрлицо — покупатель")
+    assert "20.00 — сумма заказа" in text

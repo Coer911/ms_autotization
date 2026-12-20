@@ -42,6 +42,7 @@ SNAPSHOT_MAX_AGE = timedelta(minutes=15)
 MAPPING_MAX_AGE = timedelta(hours=24)
 LEASE = timedelta(minutes=10)
 DESCRIPTION_MAX = 4096
+COMMENT_MAX = DESCRIPTION_MAX - 512
 DEMAND_STATUSES = frozenset({"delivering", "delivered"})
 
 
@@ -631,24 +632,25 @@ def _money(value) -> str:
 
 
 def order_comment(account_id: str, number: str, posting: dict) -> str:
-    lines = [f"ОЗОН ФБС {account_id} — отправление {number}"]
+    """Не длиннее COMMENT_MAX: остаётся место под отметку потери. Лишние товары заменяются строкой-счётчиком."""
+    head = [f"ОЗОН ФБС {account_id} — отправление {number}"]
+    blocks = []
     total = Decimal(0)
     for item in posting.get("products") or []:
         price = _money(item.get("price"))
         quantity = item.get("quantity")
         if price and isinstance(quantity, int):
             total += Decimal(price) * quantity
-        lines += [
+        blocks.append(_clean([
             f"{item.get('offer_id') or ''} — артикул товара",
             f"{price} — цена товара",
             f"{item.get('name') or ''} — имя товара",
             f"{quantity if quantity is not None else ''} — количество товара",
-        ]
-    if total:
-        lines.append(f"{total} — сумма заказа")
+        ]))
+    tail = [f"{total} — сумма заказа"] if total else []
     shipment = _parse(posting.get("shipment_date") or "")
     if shipment:
-        lines.append(f"{shipment.astimezone(MSK).date().isoformat()} — дата отгрузки")
+        tail.append(f"{shipment.astimezone(MSK).date().isoformat()} — дата отгрузки")
     barcodes = posting.get("barcodes") or {}
     analytics = posting.get("analytics_data") or {}
     pairs = [
@@ -659,8 +661,17 @@ def order_comment(account_id: str, number: str, posting: dict) -> str:
         (analytics.get("city"), "город доставки"),
         ("юрлицо" if analytics.get("is_legal") else "", "покупатель"),
     ]
-    lines += [f"{value} — {label}" for value, label in pairs if value]
-    return "\n".join(line for line in lines if not line.startswith(" — "))[:DESCRIPTION_MAX]
+    tail += [f"{value} — {label}" for value, label in pairs if value]
+    for kept in range(len(blocks), -1, -1):
+        rest = [f"ещё товаров: {len(blocks) - kept}, полный список в позициях"] if kept < len(blocks) else []
+        text = "\n".join(head + [line for block in blocks[:kept] for line in block] + rest + tail)
+        if len(text) <= COMMENT_MAX:
+            return text
+    return head[0]
+
+
+def _clean(lines: list[str]) -> list[str]:
+    return [line for line in lines if not line.startswith(" — ")]
 
 
 def _demand_body(run: _Run, lines, refs, order_id: str) -> dict:
