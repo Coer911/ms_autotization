@@ -73,15 +73,19 @@ def estimate(posting: dict) -> dict[str, Decimal] | None:
 
 
 def acquiring_rows(payload: dict) -> list[tuple[str, str, str]]:
+    """Одна строка на начисление: несколько товаров внутри складываются, ключ в базе — accrual_id."""
     rows = []
     for item in payload.get("accruals") or []:
         if item.get("accrued_category") != "ITEM":
             continue
-        for fee in ((item.get("item_fees") or {}).get("fees")) or []:
-            for part in fee.get("fees") or []:
-                if part.get("type_id") == ACQUIRING_TYPE:
-                    rows.append((str(item.get("accrual_id")), str(item.get("unit_number") or ""),
-                                 str(_amount(part.get("accrued")))))
+        parts = [
+            _amount(part.get("accrued"))
+            for fee in ((item.get("item_fees") or {}).get("fees")) or []
+            for part in fee.get("fees") or []
+            if part.get("type_id") == ACQUIRING_TYPE
+        ]
+        if parts:
+            rows.append((str(item.get("accrual_id")), str(item.get("unit_number") or ""), str(sum(parts))))
     return rows
 
 

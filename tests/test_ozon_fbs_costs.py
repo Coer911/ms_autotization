@@ -54,6 +54,14 @@ def test_actual_buckets_match_live_sample():
     assert overhead_kopecks(costs) == 49095
 
 
+def test_acquiring_of_several_items_in_one_accrual_is_summed():
+    payload = {"accruals": [{"accrual_id": 5, "unit_number": "1-1-1", "accrued_category": "ITEM", "item_fees": {"fees": [
+        {"sku": 1, "fees": [{"type_id": 1, "accrued": {"amount": "-3.5"}}]},
+        {"sku": 2, "fees": [{"type_id": 1, "accrued": {"amount": "-1.25"}}, {"type_id": 69, "accrued": {"amount": "-9"}}]},
+    ]}}]}
+    assert acquiring_rows(payload) == [("5", "1-1-1", "-4.75")]
+
+
 def test_estimate_uses_commission_and_skips_zero():
     live = {"financial_data": {"products": [{"commission_amount": -4345.6, "payout": 6518.4}]}}
     assert estimate(live)["commission"] == Decimal("4345.6")
