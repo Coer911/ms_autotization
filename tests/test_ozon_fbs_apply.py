@@ -296,6 +296,17 @@ def test_stale_snapshot_and_mapping_block_writes(tmp_path):
     assert fake.calls == [] and fake2.calls == []
 
 
+def test_failed_refresh_keeps_published_map(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        store.fail_run(store.begin_run("CCR", NOW), NOW, "incomplete_fetch")
+        outcome = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert outcome["detail"] != "mapping_stale"
+
+
 def test_second_worker_gets_busy(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")

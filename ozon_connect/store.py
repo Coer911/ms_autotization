@@ -295,6 +295,17 @@ class Store:
             (account_id,),
         ).fetchone()
 
+    def latest_complete_run(self, account_id: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            """
+            SELECT * FROM import_runs
+            WHERE account_id = ? AND status = 'complete'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (account_id,),
+        ).fetchone()
+
     def load_mappings(self, account_id: str) -> dict[str, Link]:
         rows = self.conn.execute(
             "SELECT * FROM mappings WHERE account_id = ? ORDER BY offer_id",

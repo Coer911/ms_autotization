@@ -319,9 +319,9 @@ def _fresh(run: _Run, moment: datetime, lines: list[dict]) -> str:
     seen = _parse(run.store.seen_at(run.posting["event_key"]) or run.posting.get("received_at") or "")
     if seen is None or moment - seen > SNAPSHOT_MAX_AGE:
         return "snapshot_stale"
-    latest = run.store.latest_run(run.account_id)
+    latest = run.store.latest_complete_run(run.account_id)
     finished = _parse(latest["finished_at"] or "") if latest is not None else None
-    if latest is None or latest["status"] != "complete" or finished is None or moment - finished > MAPPING_MAX_AGE:
+    if finished is None or moment - finished > MAPPING_MAX_AGE:
         return "mapping_stale"
     for line in lines:
         verified = _parse(line.get("verified_at") or "")
