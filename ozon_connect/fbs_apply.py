@@ -406,7 +406,7 @@ async def _apply(run: _Run, moment: datetime) -> dict:
             await run.warn("DIRECTORY", f"{account_id} {number}: нет статуса {CANCEL_STATE}")
             return await run.finish("blocked", f"state:{CANCEL_STATE}", ms_order_id=order_id)
         positions = await _positions_of(run.ms, "customerorder", order_id)
-        if _state_name(order) == CANCEL_STATE and not any(held_by_id(positions, "reserve").values()):
+        if _state_id(order) == cancel_id and not any(held_by_id(positions, "reserve").values()):
             return await run.finish("done", "cancelled", ms_order_id=order_id)
         if not run.writes:
             return await run.finish("blocked", "cancel_order", ms_order_id=order_id)
@@ -453,7 +453,7 @@ async def _apply(run: _Run, moment: datetime) -> dict:
         positions = await _positions_of(run.ms, "customerorder", order_id)
 
     if not demand_due(status, outcome):
-        if status != "awaiting_deliver" or _state_name(order) != NEW_STATE:
+        if status != "awaiting_deliver" or _state_id(order) != refs["new_state"]:
             return await run.finish("done", "order_only", ms_order_id=order_id)
         assembled_id = _uuid(directory, "customerorder_state", ASSEMBLED_STATE)
         if not assembled_id:
@@ -492,15 +492,17 @@ async def _apply(run: _Run, moment: datetime) -> dict:
     if not state_id:
         await run.warn("DIRECTORY", f"{account_id} {number}: нет статуса {state_name}")
         return await run.finish("blocked", f"state:{state_name}", ms_order_id=order_id, ms_demand_id=demand_id)
-    if _state_name(order) != state_name:
+    if _state_id(order) != state_id:
         if not run.writes:
             return await run.finish("blocked", "set_state", ms_order_id=order_id, ms_demand_id=demand_id)
         await run.put(f"entity/customerorder/{order_id}", {"state": _state_ref(state_id)})
     return await run.finish("done", state_name, ms_order_id=order_id, ms_demand_id=demand_id)
 
 
-def _state_name(doc: dict | None) -> str:
-    return (((doc or {}).get("state")) or {}).get("name") or ""
+def _state_id(doc: dict | None) -> str:
+    """Без expand=state МойСклад отдаёт статус только ссылкой, имени в нём нет."""
+    href = ((((doc or {}).get("state")) or {}).get("meta") or {}).get("href") or ""
+    return href.rstrip("/").rsplit("/", 1)[-1] if href else ""
 
 
 def _order_mismatch(order: dict, refs: dict) -> str:

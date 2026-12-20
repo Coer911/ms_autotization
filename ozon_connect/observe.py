@@ -17,6 +17,7 @@ INTERVAL = 300
 _DAYS = 7
 MAPPING_REFRESH = timedelta(hours=12)
 MAPPING_RETRY = timedelta(minutes=30)
+MAPPING_RUNNING = timedelta(hours=2)
 
 
 def observe_once(settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None) -> str:
@@ -75,7 +76,9 @@ def _refresh_mapping(settings, store, moment: datetime, execute=None) -> str:
                 return ""
         else:
             started = _moment(latest["started_at"])
-            if started is not None and moment - started < MAPPING_RETRY:
+            # Незакрытый запуск может ещё идти (ручной import): два publish подряд перепутают порядок карты.
+            pause = MAPPING_RETRY if latest["finished_at"] else MAPPING_RUNNING
+            if started is not None and moment - started < pause:
                 return ""
     if execute is None:
         from ozon_connect.importer import execute

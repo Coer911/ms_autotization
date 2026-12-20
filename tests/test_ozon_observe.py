@@ -343,9 +343,15 @@ def test_mapping_refresh_only_when_old_and_throttled_after_failure(tmp_path):
             ("2026-12-21T17:00:00+00:00",),
         )
         assert _refresh_mapping(settings, store, late, execute) == ""
+        store.conn.execute(
+            "UPDATE import_runs SET started_at = ? WHERE status = 'incomplete'", ("2026-12-21T16:00:00+00:00",),
+        )
+        assert _refresh_mapping(settings, store, late, execute) == ""
+        store.conn.execute("UPDATE import_runs SET finished_at = started_at WHERE status = 'incomplete'")
+        assert _refresh_mapping(settings, store, late, execute) == "CCR: карта обновлена"
     finally:
         store.close()
-    assert calls == ["CCR", "CCR"]
+    assert calls == ["CCR", "CCR", "CCR"]
 
     def broken(_settings, account):
         raise OzonError("нет", "MOYSKLAD_TOKEN")

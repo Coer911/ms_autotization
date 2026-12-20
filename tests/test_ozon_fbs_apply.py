@@ -362,6 +362,8 @@ def test_awaiting_deliver_moves_new_order_to_assembled_only(tmp_path):
     settings, store = _prepare(tmp_path, fake)
     try:
         _run(store, settings, fake)
+        for doc in fake.db["customerorder"].values():
+            doc["state"] = {"meta": doc["state"]["meta"]}
         assert _observe(store, settings, "awaiting_deliver") == "inserted"
         result = _run(store, settings, fake, now=LATER)
         again = _run(store, settings, fake, now=LATER)
