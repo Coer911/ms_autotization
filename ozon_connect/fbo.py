@@ -127,8 +127,6 @@ def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = D
         found.extend(collect_fbo(post, _stamp(cursor), _stamp(chunk)))
         cursor = chunk
     observed = _stamp(end)
-    if since:
-        store.set_fbo_since_read(account.id, since)
     saved = 0
     for raw in found:
         try:
@@ -139,6 +137,8 @@ def pull_fbo(store: Store, account, moment: datetime, poster=None, days: int = D
             continue
         store.save_fbo(account.id, row, observed)
         saved += 1
+    if since:
+        store.set_fbo_since_read(account.id, since)
     return saved
 
 
