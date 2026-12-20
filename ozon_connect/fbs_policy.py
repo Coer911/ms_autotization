@@ -14,9 +14,10 @@ from ozon_connect.errors import OzonError
 # у соседних статусов кириллическое «ФБО». Пока FBO выключен, имя в сверку не входит.
 DELIVERED_STATE = "ДОСТАВЛЕН / ОЗОН"
 NEW_STATE = "НОВЫЙ ОЗОН / ФБС /"
+ASSEMBLED_STATE = "СОБРАН НА СКЛАДЕ / ОЖИДАЕТ ОТГРУЗКИ"
 DELIVERING_STATE = "ДОСТАВЛЯЕТСЯ / ОЗОН"
 CANCEL_STATE = "ОТМЕНЕН"
-ORDER_STATES = (NEW_STATE, DELIVERING_STATE, DELIVERED_STATE, CANCEL_STATE)
+ORDER_STATES = (NEW_STATE, ASSEMBLED_STATE, DELIVERING_STATE, DELIVERED_STATE, CANCEL_STATE)
 OURS = "ozon"
 LOSS_COMMENT = (
     "Ozon {posting}: товар потерян. На остаток не возвращать. "

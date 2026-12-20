@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ozon_connect.errors import OzonError
 from ozon_connect.fbs_poll import pull_account, reconcile_unfulfilled
@@ -15,6 +15,9 @@ log = logging.getLogger("ozon_connect.observe")
 
 INTERVAL = 300
 _DAYS = 7
+MAPPING_REFRESH = timedelta(hours=12)
+MAPPING_RETRY = timedelta(minutes=30)
+MAPPING_RUNNING = timedelta(hours=2)
 
 
 def observe_once(settings, moment: datetime | None = None, list_poster=None, unfulfilled_poster=None, ms=None) -> str:
@@ -36,6 +39,9 @@ def observe_once(settings, moment: datetime | None = None, list_poster=None, unf
                 store, account, moment, unfulfilled_poster,
             )))
         if settings.external_writes_allowed:
+            refreshed = _refresh_mapping(settings, store, moment)
+            if refreshed:
+                lines.append(refreshed)
             lines.append(_safe(settings.pilot_account, lambda: _resume_pilot(settings)))
     finally:
         store.close()
@@ -56,6 +62,39 @@ def observe_loop(settings, stop: threading.Event, interval: int = INTERVAL) -> N
             log.exception("цикл наблюдения не прошёл и будет повторён")
         if stop.wait(interval):
             return
+
+
+def _refresh_mapping(settings, store, moment: datetime, execute=None) -> str:
+    """Исполнитель не пишет по карте старше суток, поэтому кабинет с открытой записью
+    перечитывает её раз в 12 часов; после неудачи повтор не чаще раза в 30 минут."""
+    account = settings.pilot_account
+    latest = store.latest_run(account)
+    if latest is not None:
+        if latest["status"] == "complete":
+            finished = _moment(latest["finished_at"])
+            if finished is not None and moment - finished < MAPPING_REFRESH:
+                return ""
+        else:
+            started = _moment(latest["started_at"])
+            # Незакрытый запуск может ещё идти (ручной import): два publish подряд перепутают порядок карты.
+            pause = MAPPING_RETRY if latest["finished_at"] else MAPPING_RUNNING
+            if started is not None and moment - started < pause:
+                return ""
+    if execute is None:
+        from ozon_connect.importer import execute
+    try:
+        _, code = execute(settings, account=account)
+    except Exception as error:
+        return f"{account}: карта не обновлена {getattr(error, 'code', None) or type(error).__name__}"
+    return f"{account}: карта обновлена" if code == 0 else f"{account}: карта не обновлена"
+
+
+def _moment(value) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _resume_pilot(settings) -> str:

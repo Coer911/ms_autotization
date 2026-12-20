@@ -13,7 +13,13 @@ from hub.moysklad.client import MoySklad
 from ozon_connect.alerts import RedactSecrets, install_redaction, send_alert
 from ozon_connect.fbs_apply import apply_posting, mark_loss, need_by_id
 from ozon_connect.fbs_events import poll_row, seal
-from ozon_connect.fbs_policy import CANCEL_STATE, DELIVERED_STATE, DELIVERING_STATE, NEW_STATE
+from ozon_connect.fbs_policy import (
+    ASSEMBLED_STATE,
+    CANCEL_STATE,
+    DELIVERED_STATE,
+    DELIVERING_STATE,
+    NEW_STATE,
+)
 from ozon_connect.mapping import Link
 from ozon_connect.settings import Account, Route, Settings, load_settings
 from ozon_connect.store import Store
@@ -33,6 +39,7 @@ NEW = "88888888-8888-8888-8888-888888888888"
 DELIVERING = "99999999-9999-9999-9999-999999999999"
 DELIVERED = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 CANCEL = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+ASSEMBLED = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 CODE = "ozon-CCR-100-1-1"
 
 
@@ -89,7 +96,8 @@ def _prepare(tmp_path, fake, status="awaiting_packaging", products=None, substat
     route = settings.accounts[0].route
     _observe(store, settings, status, products, substatus, NOW)
     store.publish("CCR", store.begin_run("CCR", NOW), [_link("ART-1", verified), _link("ART-2", verified)], [], NOW)
-    names = ((NEW, NEW_STATE), (DELIVERING, DELIVERING_STATE), (DELIVERED, DELIVERED_STATE), (CANCEL, CANCEL_STATE))
+    names = ((NEW, NEW_STATE), (DELIVERING, DELIVERING_STATE), (DELIVERED, DELIVERED_STATE), (CANCEL, CANCEL_STATE),
+             (ASSEMBLED, ASSEMBLED_STATE))
     for ident, name in names:
         fake.states["customerorder"].append({
             **meta("state", ident, "customerorder/metadata/states"),
@@ -190,9 +198,9 @@ def test_awaiting_deliver_is_not_a_shipment(tmp_path):
         result = _run(store, settings, fake)
     finally:
         store.close()
-    assert result["detail"] == "order_only"
+    assert result["detail"] == ASSEMBLED_STATE
     assert fake.db["demand"] == {}
-    assert _only(fake, "customerorder")["state"]["name"] == NEW_STATE
+    assert _only(fake, "customerorder")["state"]["name"] == ASSEMBLED_STATE
 
 
 def test_order_created_but_answer_lost_is_found_by_external_code(tmp_path):
@@ -296,6 +304,17 @@ def test_stale_snapshot_and_mapping_block_writes(tmp_path):
     assert fake.calls == [] and fake2.calls == []
 
 
+def test_failed_refresh_keeps_published_map(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        store.fail_run(store.begin_run("CCR", NOW), NOW, "incomplete_fetch")
+        outcome = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert outcome["detail"] != "mapping_stale"
+
+
 def test_second_worker_gets_busy(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
@@ -336,6 +355,26 @@ def test_cancel_before_shipment_clears_reserve(tmp_path):
     assert order["state"]["name"] == CANCEL_STATE
     assert fake.position_rows(order["id"])[0]["reserve"] == 0
     assert fake.db["demand"] == {}
+
+
+def test_awaiting_deliver_moves_new_order_to_assembled_only(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        _run(store, settings, fake)
+        for doc in fake.db["customerorder"].values():
+            doc["state"] = {"meta": doc["state"]["meta"]}
+        assert _observe(store, settings, "awaiting_deliver") == "inserted"
+        result = _run(store, settings, fake, now=LATER)
+        again = _run(store, settings, fake, now=LATER)
+    finally:
+        store.close()
+    order = _only(fake, "customerorder")
+    assert result["detail"] == ASSEMBLED_STATE
+    assert again["detail"] == "order_only"
+    assert order["state"]["name"] == ASSEMBLED_STATE
+    assert fake.db["demand"] == {}
+    assert fake.position_rows(order["id"])[0]["reserve"] > 0
 
 
 def test_cancel_after_shipment_does_not_undo_stock(tmp_path):
