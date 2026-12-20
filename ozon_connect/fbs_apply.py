@@ -26,6 +26,7 @@ from ozon_connect.errors import OzonError
 from ozon_connect.fbs_events import resolve_route
 from ozon_connect.fbs_plan import _lines
 from ozon_connect.fbs_policy import (
+    ASSEMBLED_STATE,
     CANCEL_STATE,
     DELIVERED_STATE,
     DELIVERING_STATE,
@@ -452,7 +453,16 @@ async def _apply(run: _Run, moment: datetime) -> dict:
         positions = await _positions_of(run.ms, "customerorder", order_id)
 
     if not demand_due(status, outcome):
-        return await run.finish("done", "order_only", ms_order_id=order_id)
+        if status != "awaiting_deliver" or _state_name(order) != NEW_STATE:
+            return await run.finish("done", "order_only", ms_order_id=order_id)
+        assembled_id = _uuid(directory, "customerorder_state", ASSEMBLED_STATE)
+        if not assembled_id:
+            await run.warn("DIRECTORY", f"{account_id} {number}: нет статуса {ASSEMBLED_STATE}")
+            return await run.finish("done", "order_only", ms_order_id=order_id)
+        if not run.writes:
+            return await run.finish("blocked", "set_state", ms_order_id=order_id)
+        await run.put(f"entity/customerorder/{order_id}", {"state": _state_ref(assembled_id)})
+        return await run.finish("done", ASSEMBLED_STATE, ms_order_id=order_id)
 
     if demand is not None:
         demand = await run.ms.get(f"entity/demand/{demand_id}")
