@@ -794,7 +794,7 @@ def test_new_order_gets_comment_and_ozon_failure_does_not_block(tmp_path):
         finally:
             store.close()
         description = _only(fake, "customerorder").get("description")
-        assert (expected in description) if expected else not description
+        assert (expected in description) if expected else description == "ОЗОН ФБС CCR — отправление 100-1-1"
 
 
 def _prepare_dir(tmp_path, name, fake):
@@ -823,3 +823,16 @@ def test_order_and_demand_keep_moysklad_numbering(tmp_path):
     for entity in ("customerorder", "demand"):
         doc = _only(fake, entity)
         assert doc["name"] != "100-1-1" and doc["externalCode"] == CODE
+
+
+def test_own_document_of_other_posting_is_not_topseller(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivering")
+    fake.db["customerorder"]["x"] = {"id": "x", "name": "100-1-1", "externalCode": "ozon-CCR-999-1-1"}
+    try:
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["detail"] != "topseller_exists" and "topseller" not in result["detail"]
+    demand = [d for d in fake.db["demand"].values()][0]
+    assert demand["description"] == "ОЗОН ФБС CCR — отправление 100-1-1"

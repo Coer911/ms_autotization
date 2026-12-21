@@ -254,7 +254,8 @@ class _Run:
 
     async def foreign(self, entity: str) -> list[dict]:
         rows = await _rows(self.ms, f"entity/{entity}", filter=f"name={self.number}")
-        return [row for row in rows if row.get("externalCode") != self.code]
+        # Свои документы других отправлений (ozon-…) не чужие: их имя ставит счётчик МойСклад и может совпасть.
+        return [row for row in rows if not str(row.get("externalCode") or "").startswith("ozon-")]
 
     def renew(self) -> None:
         now = datetime.now(UTC)
@@ -594,6 +595,7 @@ def _common(run: _Run, refs: dict) -> dict:
     return {
         # Номер отправления — во внешнем коде и комментарии: имя с номером Ozon сбивает автонумерацию МойСклад.
         "externalCode": run.code,
+        "description": f"ОЗОН ФБС {run.account_id} — отправление {run.number}",
         "applicable": True,
         "organization": _ref("organization", refs["organization"]),
         "agent": _ref("counterparty", refs["counterparty"]),
