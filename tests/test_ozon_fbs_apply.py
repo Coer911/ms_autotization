@@ -269,7 +269,7 @@ def test_topseller_race_releases_our_reserve(tmp_path):
     assert "TOPSELLER" in alerts
 
 
-def test_stock_is_checked_per_product_not_per_line(tmp_path):
+def test_shortage_ships_into_minus_without_reserve(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered", products=[("ART-1", 1), ("ART-2", 1)])
     fake.free_stock[(PRODUCT, STORE_ID)] = 1
@@ -280,9 +280,9 @@ def test_stock_is_checked_per_product_not_per_line(tmp_path):
         store.close()
     order = _only(fake, "customerorder")
     assert need_by_id([{"ms_id": "x", "quantity": 1}, {"ms_id": "x", "quantity": 1}]) == {"x": 2}
-    assert result["detail"] == "stock_short"
+    assert result["phase"] == "done"
     assert [row["reserve"] for row in fake.position_rows(order["id"])] == [0, 0]
-    assert fake.db["demand"] == {}
+    assert len(fake.db["demand"]) == 1
     assert alerts == ["STOCK"]
 
 
@@ -579,12 +579,13 @@ def test_reserve_is_restored_when_stock_returns(tmp_path):
     try:
         first = _run(store, settings, fake)
         again = _run(store, settings, fake)
+        empty = fake.position_rows(_only(fake, "customerorder")["id"])[0]["reserve"]
         fake.free_stock[(PRODUCT, STORE_ID)] = 5
         restored = _run(store, settings, fake)
     finally:
         store.close()
     order = _only(fake, "customerorder")
-    assert first["detail"] == again["detail"] == "stock_short"
+    assert first["detail"] == again["detail"] == "order_only" and empty == 0
     assert restored["detail"] == "order_only"
     assert fake.position_rows(order["id"])[0]["reserve"] == 2
 
