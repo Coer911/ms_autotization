@@ -350,11 +350,12 @@ async def _apply(run: _Run, moment: datetime) -> dict:
         "project": _uuid(directory, "project", route["project"]),
         "store": _uuid(directory, "store", route["ms_store"]),
         "counterparty": _uuid(directory, "counterparty", run.account.route.counterparty),
-        "contract": _uuid(directory, "contract", run.account.route.contract),
+        "contract": _uuid(directory, "contract", run.account.route.contract) if run.account.route.contract else "",
         "saleschannel": _uuid(directory, "saleschannel", run.account.route.sales_channel),
         "new_state": _uuid(directory, "customerorder_state", NEW_STATE),
     }
-    missing = [name for name, ident in refs.items() if not ident]
+    # Договор необязателен: у юрлица «для МП» договора с Ozon в МойСклад нет.
+    missing = [name for name, ident in refs.items() if not ident and (name != "contract" or run.account.route.contract)]
     if missing:
         detail = "directory:" + ",".join(missing)
         await run.warn("DIRECTORY", f"{account_id} {number}: {detail}")
@@ -590,8 +591,8 @@ def _common(run: _Run, refs: dict) -> dict:
         "agent": _ref("counterparty", refs["counterparty"]),
         "store": _ref("store", refs["store"]),
         "project": _ref("project", refs["project"]),
-        "contract": _ref("contract", refs["contract"]),
         "salesChannel": _ref("saleschannel", refs["saleschannel"]),
+        **({"contract": _ref("contract", refs["contract"])} if refs["contract"] else {}),
     }
 
 

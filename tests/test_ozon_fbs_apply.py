@@ -812,3 +812,18 @@ def test_long_comment_drops_items_not_tail_and_leaves_room_for_loss():
     assert len(text) <= COMMENT_MAX
     assert "ещё товаров:" in text and text.endswith("юрлицо — покупатель")
     assert "20.00 — сумма заказа" in text
+
+
+def test_empty_contract_creates_order_without_contract(tmp_path):
+    from dataclasses import replace
+
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    account = settings.accounts[0]
+    settings = replace(settings, accounts=(replace(account, route=replace(account.route, contract="")),))
+    try:
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["phase"] == "done"
+    assert not _only(fake, "customerorder").get("contract")
