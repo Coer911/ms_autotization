@@ -811,3 +811,15 @@ def test_long_comment_drops_items_not_tail_and_leaves_room_for_loss():
     assert len(text) <= COMMENT_MAX
     assert "ещё товаров:" in text and text.endswith("юрлицо — покупатель")
     assert "20.00 — сумма заказа" in text
+
+
+def test_order_and_demand_keep_moysklad_numbering(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivering")
+    try:
+        _run(store, settings, fake)
+    finally:
+        store.close()
+    for entity in ("customerorder", "demand"):
+        doc = _only(fake, entity)
+        assert doc["name"] != "100-1-1" and doc["externalCode"] == CODE

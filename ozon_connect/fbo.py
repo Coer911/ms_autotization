@@ -190,8 +190,9 @@ def _refs(store: Store, account) -> tuple[dict, list[str]]:
 
 def _body(code: str, number: str, refs: dict, lines: list[dict], *, reserve: bool | None) -> dict:
     body = {
-        "name": number,
+        # Номер отправления — во внешнем коде и комментарии: имя с номером Ozon сбивает автонумерацию МойСклад.
         "externalCode": code,
+        "description": f"ОЗОН ФБО — отправление {number}",
         "applicable": True,
         "organization": _ref("organization", refs["organization"]),
         "agent": _ref("counterparty", refs["counterparty"]),

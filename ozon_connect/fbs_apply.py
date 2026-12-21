@@ -592,7 +592,7 @@ async def _loss(run: _Run, order: dict | None, demand_id: str) -> dict:
 
 def _common(run: _Run, refs: dict) -> dict:
     return {
-        "name": run.number,
+        # Номер отправления — во внешнем коде и комментарии: имя с номером Ozon сбивает автонумерацию МойСклад.
         "externalCode": run.code,
         "applicable": True,
         "organization": _ref("organization", refs["organization"]),

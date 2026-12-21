@@ -125,7 +125,7 @@ def test_new_posting_creates_order_with_reserve_on_fbo_store(tmp_path):
     result = _pass(settings, store, fake, _posting("awaiting_deliver"))
     assert result[0]["phase"] == "done" and result[0]["detail"] == "order"
     order = fake.db["customerorder"][result[0]["ms_order_id"]]
-    assert order["name"] == NUMBER
+    assert NUMBER in order["description"] and order["name"] != NUMBER
     assert order["externalCode"] == fbo_code("CCR", NUMBER)
     assert order["store"]["meta"]["href"].endswith(STORE_ID)
     assert order["project"]["meta"]["href"].endswith(PROJECT)
