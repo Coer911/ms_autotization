@@ -51,15 +51,17 @@ async def test_published_sheet_comes_as_file(fake, make_hub):
 
 
 async def test_debug_reports_each_failure_in_plain_words(fake, make_hub):
-    hub = await _hub(make_hub, "debug")
+    from test_logistics_sheet import _with_base
+    hub = await make_hub(_with_base())
+    hub.settings.telegram_token, hub.settings.notify_chat, hub.settings.notify_level = "tg", "-100", "debug"
     order = _prepare(fake)
-    order["shipmentAddress"] = ""
     await _see(hub, fake, order)
     await _move(hub, fake, order)
+    await hub.engine.scheduled(datetime(2026, 11, 13, 7, 0, tzinfo=MSK))
     text = _texts(hub)[-1]
-    assert text.startswith("⚠️ Маршрутный лист: ")
-    assert "заполните адрес в заказе" in text and "Попробую ещё раз" in text
-    assert "RouteReport" not in text and TARGET not in text
+    assert text.startswith("⚠️ Публикация маршрутного листа: ")
+    assert "Попробую ещё раз" in text
+    assert "DiskError" not in text and TARGET not in text
 
 
 def test_texts_are_human():
@@ -85,11 +87,13 @@ async def test_repeat_press_is_quiet(fake, make_hub):
 
 
 async def test_failure_is_reported_once_not_on_every_retry(fake, make_hub):
-    hub = await _hub(make_hub, "debug")
+    from test_logistics_sheet import _with_base
+    hub = await make_hub(_with_base())
+    hub.settings.telegram_token, hub.settings.notify_chat, hub.settings.notify_level = "tg", "-100", "debug"
     order = _prepare(fake)
-    order["shipmentAddress"] = ""
     await _see(hub, fake, order)
     await _move(hub, fake, order)
+    await hub.engine.scheduled(datetime(2026, 11, 13, 7, 0, tzinfo=MSK))
     from sqlalchemy import update
 
     from hub.storage import runs
