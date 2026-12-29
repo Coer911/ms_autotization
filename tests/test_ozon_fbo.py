@@ -677,6 +677,19 @@ def test_cancel_releases_reserve_under_staff_state(tmp_path):
     assert fake.db["customerorder"][order_id]["state"]["name"] == LOST_STATE
 
 
+def test_cancel_does_not_overwrite_return_state(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    returned = _posting("awaiting_packaging")
+    returned["substatus"] = "posting_returned_to_warehouse"
+    _pass(settings, store, fake, returned)
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "cancelled")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == RETURN_STATE
+
+
 def test_fbs_cancel_state_is_not_used(tmp_path):
     fake, store = _fake(), _store(tmp_path)
     settings = _settings(tmp_path / "ozon.sqlite3")

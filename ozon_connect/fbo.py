@@ -487,18 +487,21 @@ async def apply_fbo(
             if float(row.get("reserve") or 0) > 0
         ]
         cancel_id = states.get("cancel", "")
-        staff_parked = bool(staff.get(_state_id(order), ""))
-        if not cancel_id and not staff_parked:
+        return_id = states.get("return", "")
+        current = _state_id(order)
+        # «ВОЗВРАТ / ФБО» тоже не затираем: возврат уже отмечен, отмена его не подменяет.
+        parked = bool(staff.get(current, "")) or bool(return_id and current == return_id)
+        if not cancel_id and not parked:
             return result("blocked", "state:" + names["cancel"], order_id)
-        already = _state_id(order) == cancel_id and not reserved
+        already = current == cancel_id and not reserved
         if already:
             return result("done", "cancelled", order_id)
         if not writes:
             return result("dry_run", "release_reserve", order_id)
         if reserved:
             await _release(ms, order_id)
-        # Статус сотрудника не затираем: резерв уже снят, отмену допишет человек.
-        if staff.get(_state_id(order), ""):
+        # Статус сотрудника и возврат не затираем: резерв уже снят, отмену допишет человек.
+        if parked:
             return result("hold", "cancelled", order_id)
         if _state_id(order) != cancel_id:
             await ms.put(
