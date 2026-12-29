@@ -62,13 +62,26 @@ def _poster(*postings):
     return post
 
 
+NEW_STATE = "НОВЫЙ ОЗОН / ФБО /"
+DELIVERING_STATE = "ДОСТАВЛЯЕТСЯ / ОЗОН"
+DELIVERED_STATE = "ДОСТАВЛЕН / ОЗОН"
+CANCEL_STATE = "ОТМЕНЕН"
+OZON_AGENT = {**meta("counterparty", AGENT), "id": AGENT}
+
+
 def _fake() -> FakeMoySklad:
     fake = FakeMoySklad()
-    ident = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-    fake.states["customerorder"].append({
-        **meta("state", ident, "customerorder/metadata/states"),
-        "id": ident, "name": "ДОСТАВЛЕН / ВЫПОЛНЕН", "stateType": "Regular", "color": 1,
-    })
+    for ident, name in (
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1", NEW_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2", DELIVERING_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3", DELIVERED_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa4", CANCEL_STATE),
+    ):
+        fake.states["customerorder"].append({
+            **meta("state", ident, "customerorder/metadata/states"),
+            "id": ident, "name": name, "stateType": "Regular", "color": 1,
+        })
+    fake.free_stock[(PRODUCT, STORE_ID)] = 100
     return fake
 
 
@@ -130,6 +143,7 @@ def test_new_posting_creates_order_with_reserve_on_fbo_store(tmp_path):
     assert order["store"]["meta"]["href"].endswith(STORE_ID)
     assert order["project"]["meta"]["href"].endswith(PROJECT)
     assert order["salesChannel"]["meta"]["href"].endswith(CHANNEL)
+    assert order["state"]["name"] == NEW_STATE
     [position] = fake.position_rows(order["id"])
     assert (position["quantity"], position["reserve"], position["price"]) == (2, 2, 45050)
     assert fake.db["demand"] == {}
@@ -138,14 +152,16 @@ def test_new_posting_creates_order_with_reserve_on_fbo_store(tmp_path):
 def test_delivered_creates_demand_once(tmp_path):
     fake, store = _fake(), _store(tmp_path)
     settings = _settings(tmp_path / "ozon.sqlite3")
-    _pass(settings, store, fake, _posting("delivering"))
-    result = _pass(settings, store, fake, _posting("delivered"))
-    assert result[0]["detail"] == "demand"
+    moving = _pass(settings, store, fake, _posting("delivering"))
+    assert moving[0]["detail"] == "delivering"
     [demand] = fake.db["demand"].values()
-    assert demand["customerOrder"]["meta"]["href"].endswith(result[0]["ms_order_id"])
+    assert demand["customerOrder"]["meta"]["href"].endswith(moving[0]["ms_order_id"])
     assert demand["store"]["meta"]["href"].endswith(STORE_ID)
     assert demand["applicable"] is True
-    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == "ДОСТАВЛЕН / ВЫПОЛНЕН"
+    assert fake.db["customerorder"][moving[0]["ms_order_id"]]["state"]["name"] == DELIVERING_STATE
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "delivered"
+    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == DELIVERED_STATE
     assert _pass(settings, store, fake, _posting("delivered")) == []
     assert len(fake.db["customerorder"]) == 1 and len(fake.db["demand"]) == 1
 
@@ -153,7 +169,8 @@ def test_delivered_creates_demand_once(tmp_path):
 def test_first_seen_delivered_gets_order_and_demand(tmp_path):
     fake, store = _fake(), _store(tmp_path)
     result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
-    assert result[0]["detail"] == "demand"
+    assert result[0]["detail"] == "delivered"
+    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == DELIVERED_STATE
     assert len(fake.db["customerorder"]) == 1 and len(fake.db["demand"]) == 1
 
 
@@ -164,6 +181,7 @@ def test_cancel_releases_reserve(tmp_path):
     result = _pass(settings, store, fake, _posting("cancelled"))
     assert (result[0]["phase"], result[0]["detail"]) == ("done", "cancelled")
     assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == CANCEL_STATE
     assert fake.db["demand"] == {}
 
 
@@ -255,11 +273,10 @@ def test_settings_read_fbo_route(monkeypatch):
 
 def test_missing_delivered_state_holds_after_demand(tmp_path):
     fake, store = FakeMoySklad(), _store(tmp_path)
+    fake.free_stock[(PRODUCT, STORE_ID)] = 100
     result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
-    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "state_missing")
-    assert len(fake.db["demand"]) == 1
-    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
-    assert len(fake.db["demand"]) == 1
+    assert result[0]["phase"] == "blocked" and result[0]["detail"].startswith("state:")
+    assert fake.db["customerorder"] == {} and fake.db["demand"] == {}
 
 
 def test_open_posting_older_than_30_days_is_still_reread(tmp_path):
@@ -269,7 +286,7 @@ def test_open_posting_older_than_30_days_is_still_reread(tmp_path):
     _pass(settings, store, fake, old)
     old["status"] = "delivered"
     result = _pass(settings, store, fake, old)
-    assert result[0]["detail"] == "demand"
+    assert result[0]["detail"] == "delivered"
 
 
 def test_first_pass_reads_from_since(tmp_path):
@@ -300,7 +317,7 @@ def test_stale_article_map_blocks_writes(tmp_path):
         finally:
             await ms.close()
 
-    assert asyncio.run(go())[0]["detail"] == "mapping_stale"
+    assert asyncio.run(go())[0]["detail"] == "snapshot_stale"
     assert _posts(fake) == []
 
 
@@ -361,11 +378,70 @@ def test_failed_import_does_not_block_with_fresh_map(tmp_path):
     assert result[0]["phase"] == "done"
 
 
-def test_number_refused_by_moysklad_is_named_and_retried(tmp_path):
-    settings, store, fake = _settings(tmp_path / "ozon.sqlite3"), _store(tmp_path), _fake()
+def test_foreign_ozon_order_is_not_duplicated(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    fake.add_order(NUMBER, agent=OZON_AGENT)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "foreign_exists")
+    assert _posts(fake) == []
+    assert len(fake.db["customerorder"]) == 1
+
+
+def test_ordinary_order_with_same_number_does_not_block(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    other = fake.add_counterparty(name="Обычный покупатель")
+    fake.add_order(NUMBER, agent=other)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"
+    ours = [doc for doc in fake.db["customerorder"].values() if doc.get("externalCode") == fbo_code("CCR", NUMBER)]
+    assert len(ours) == 1
+    assert len(fake.db["customerorder"]) == 2
+
+
+def test_unknown_status_is_held(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("arbitration"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "unknown_status:arbitration")
+    assert _posts(fake) == []
+
+
+def test_substatus_delivered_creates_demand(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    posting = _posting("delivering")
+    posting["substatus"] = "posting_delivered"
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, posting)
+    assert result[0]["detail"] == "delivered"
+    assert len(fake.db["demand"]) == 1
+
+
+def test_number_refused_by_moysklad_is_held_and_retried(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
     fake.taken_names.add(NUMBER)
     refused = _pass(settings, store, fake, _posting("awaiting_deliver"))
-    assert (refused[0]["phase"], refused[0]["detail"]) == ("failed", "NAME_TAKEN")
+    assert (refused[0]["phase"], refused[0]["detail"]) == ("hold", "NAME_TAKEN")
     fake.taken_names.clear()
     assert _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["phase"] == "done"
-    store.close()
+    assert len(fake.db["customerorder"]) == 1
+
+
+def test_short_stock_creates_order_without_reserve(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    fake.free_stock[(PRODUCT, STORE_ID)] = 0
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["detail"] == "order_no_reserve"
+    [position] = fake.position_rows(result[0]["ms_order_id"])
+    assert position["reserve"] == 0
+
+
+def test_custom_delivered_state_name(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    ident = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    fake.states["customerorder"].append({
+        **meta("state", ident, "customerorder/metadata/states"),
+        "id": ident, "name": "ВЫПОЛНЕН /FBO", "stateType": "Regular", "color": 1,
+    })
+    settings = replace(_settings(tmp_path / "ozon.sqlite3"), fbo_state_delivered="ВЫПОЛНЕН /FBO")
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "delivered"
+    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == "ВЫПОЛНЕН /FBO"

@@ -775,6 +775,13 @@ def test_ozon_project_is_not_a_route_sheet_order():
     })
     event = Event(entity="customerorder", entity_id="1", action="CREATE", source="test")
     assert asyncio.run(sheet.wants(order, event)) is False
+    order = Order.from_api({
+        "id": "2",
+        "name": "500-1-1",
+        "state": {"name": TARGET},
+        "project": {"name": "OZON FBO CCR"},
+    })
+    assert asyncio.run(sheet.wants(order, event)) is False
 
 
 def test_reconcile_skips_ozon_project():
