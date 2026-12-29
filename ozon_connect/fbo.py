@@ -443,31 +443,34 @@ async def apply_fbo(
     if order is not None:
         order = await ms.get(f"entity/customerorder/{order_id}")
         mismatch = _order_mismatch(order, refs)
-        # Отмена снимает резерв у своего заказа даже если склад или проект уже сдвинули.
-        if mismatch and outcome != "cancelled":
+        # Отмена и возврат до отгрузки снимают резерв своего заказа даже после сдвига склада.
+        if mismatch and outcome not in {"cancelled", "returned"}:
             return result("hold", f"order_mismatch:{mismatch}", order_id, demand_id)
         current = _state_id(order)
         return_id = states.get("return", "")
         parked = staff.get(current, "")
         if return_id and current == return_id and outcome != "returned":
             parked = names["return"]
-        if parked:
+        # Отмена и возврат доходят до снятия резерва. Чужой статус сотрудника не затираем.
+        if parked and outcome not in {"cancelled", "returned"}:
             return result("hold", f"staff_state:{parked}", order_id, demand_id)
 
     if outcome == "returned":
         if order is None:
             return result("hold", "returned")
         return_id = states.get("return", "")
-        if not return_id:
-            return result("blocked", "state:" + names["return"], order_id, demand_id)
+        current = _state_id(order)
+        parked = staff.get(current, "")
         if not writes:
             return result("dry_run", "returned", order_id, demand_id)
-        if stale:
-            return result("blocked", stale, order_id, demand_id)
-        # До отгрузки резерв больше не нужен. Проведённую отгрузку сами не снимаем.
+        # Снятие резерва не зависит от свежей карты артикулов и от статуса возврата.
         if demand is None:
             await _release(ms, order_id)
-        if _state_id(order) != return_id:
+        if parked:
+            return result("hold", "returned", order_id, demand_id)
+        if not return_id:
+            return result("blocked", "state:" + names["return"], order_id, demand_id)
+        if current != return_id:
             await ms.put(
                 f"entity/customerorder/{order_id}",
                 {"state": _ref("state", return_id, "customerorder/metadata/states")},
@@ -484,7 +487,8 @@ async def apply_fbo(
             if float(row.get("reserve") or 0) > 0
         ]
         cancel_id = states.get("cancel", "")
-        if not cancel_id:
+        staff_parked = bool(staff.get(_state_id(order), ""))
+        if not cancel_id and not staff_parked:
             return result("blocked", "state:" + names["cancel"], order_id)
         already = _state_id(order) == cancel_id and not reserved
         if already:
@@ -493,6 +497,9 @@ async def apply_fbo(
             return result("dry_run", "release_reserve", order_id)
         if reserved:
             await _release(ms, order_id)
+        # Статус сотрудника не затираем: резерв уже снят, отмену допишет человек.
+        if staff.get(_state_id(order), ""):
+            return result("hold", "cancelled", order_id)
         if _state_id(order) != cancel_id:
             await ms.put(
                 f"entity/customerorder/{order_id}",
@@ -640,7 +647,7 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
         lines, blockers = _lines(posting, mappings)
         outcome = outcome_of(posting["status"], posting.get("substatus") or "")
         stale = ""
-        if writes and outcome != "cancelled":
+        if writes and outcome not in {"cancelled", "returned"}:
             stale = _snapshot_stale(posting, now) or _map_stale(store, account.id, lines, now)
         need_states = [names[key] for key in _states_needed(outcome) if key not in states] if ms is not None else []
         if missing:

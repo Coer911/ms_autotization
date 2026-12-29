@@ -640,6 +640,43 @@ def test_open_snapshot_does_not_reopen_shipped_order(tmp_path):
     assert fake.db["demand"][moved["ms_demand_id"]]["applicable"] is True
 
 
+def test_return_releases_reserve_after_store_drift(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    fake.db["customerorder"][order_id]["store"] = meta("store", "99999999-9999-9999-9999-999999999999")
+    posting = _posting("awaiting_packaging")
+    posting["substatus"] = "posting_returned_to_warehouse"
+    result = _pass(settings, store, fake, posting)
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "returned")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == RETURN_STATE
+
+
+def test_stale_map_still_releases_reserve_on_return(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    posting = _posting("awaiting_packaging")
+    posting["substatus"] = "posting_returned_to_warehouse"
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(posting), since=settings.fbo_since)
+    result = _apply_at(settings, store, fake, "2026-12-22T12:00:00Z")
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "returned")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == RETURN_STATE
+
+
+def test_cancel_releases_reserve_under_staff_state(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    fake.set_state("customerorder", order_id, LOST_STATE)
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "cancelled")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == LOST_STATE
+
+
 def test_fbs_cancel_state_is_not_used(tmp_path):
     fake, store = _fake(), _store(tmp_path)
     settings = _settings(tmp_path / "ozon.sqlite3")
