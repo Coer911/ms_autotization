@@ -44,6 +44,7 @@ LEASE = timedelta(minutes=10)
 DESCRIPTION_MAX = 4096
 COMMENT_MAX = DESCRIPTION_MAX - 512
 DEMAND_STATUSES = frozenset({"delivering", "delivered"})
+NOT_UNIQUE = 3006  # docs/moysklad-api/_errors.md: нарушено ограничение уникальности параметра
 
 
 class Uncertain(Exception):
@@ -52,6 +53,10 @@ class Uncertain(Exception):
 
 class Duplicate(Exception):
     pass
+
+
+class NameTaken(Exception):
+    """МойСклад не принял номер отправления: в серии этого юрлица он занят другим документом."""
 
 
 class LeaseLost(Exception):
@@ -144,6 +149,10 @@ def _uncertain(error: Exception) -> bool:
     if isinstance(error, httpx.TransportError):
         return True
     return isinstance(error, MoySkladError) and error.status >= 500
+
+
+def name_taken(error: Exception) -> bool:
+    return NOT_UNIQUE in getattr(error, "codes", ())
 
 
 def need_by_id(lines: list[dict]) -> dict[str, int]:
@@ -253,8 +262,18 @@ class _Run:
         return await _rows(self.ms, f"entity/{entity}", filter=f"externalCode={self.code}")
 
     async def foreign(self, entity: str) -> list[dict]:
+        """Документы Ozon с этим номером, созданные не нами.
+
+        Одного номера мало: счётчик МойСклад даёт обычным заказам номера вида «отправление + 1».
+        Если контрагент Ozon или контрагент документа неизвестен, документ считается чужим.
+        """
         rows = await _rows(self.ms, f"entity/{entity}", filter=f"name={self.number}")
-        return [row for row in rows if row.get("externalCode") != self.code]
+        directory = {(row["role"], row["name"]): dict(row) for row in self.store.directory(self.account_id)}
+        ozon = _uuid(directory, "counterparty", self.account.route.counterparty)
+        return [
+            row for row in rows
+            if row.get("externalCode") != self.code and (not ozon or _href_id(row.get("agent")) in ("", ozon))
+        ]
 
     def renew(self) -> None:
         now = datetime.now(UTC)
@@ -271,6 +290,8 @@ class _Run:
         try:
             return await self.ms.post(f"entity/{entity}", body, retry=False)
         except Exception as error:
+            if name_taken(error):
+                raise NameTaken(entity) from None
             if not _uncertain(error):
                 raise
             found = await self.ours(entity)
@@ -312,6 +333,12 @@ async def apply_posting(
     except Duplicate as error:
         await run.warn("DUPLICATE", f"{account_id} {number}: несколько своих {error}")
         return await run.finish("hold", f"duplicate_{error}")
+    except NameTaken as error:
+        await run.warn("NAME_TAKEN", (
+            f"{account_id} {number}: номер занят другим документом, {error} не создан. Включите в МойСклад "
+            "«Независимая нумерация документов для юрлиц» или смените номер того документа, повтор пройдёт сам"
+        ))
+        return await run.finish("hold", f"name_taken_{error}")
     except Exception as error:
         await run.warn("APPLY", f"{account_id} {number}: сбой {type(error).__name__}")
         return await run.finish("failed", type(error).__name__)

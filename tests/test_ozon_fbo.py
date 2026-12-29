@@ -359,3 +359,13 @@ def test_failed_import_does_not_block_with_fresh_map(tmp_path):
     store.fail_run(store.begin_run("CCR", NOW), NOW, "boom")
     result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
     assert result[0]["phase"] == "done"
+
+
+def test_number_refused_by_moysklad_is_named_and_retried(tmp_path):
+    settings, store, fake = _settings(tmp_path / "ozon.sqlite3"), _store(tmp_path), _fake()
+    fake.taken_names.add(NUMBER)
+    refused = _pass(settings, store, fake, _posting("awaiting_deliver"))
+    assert (refused[0]["phase"], refused[0]["detail"]) == ("failed", "NAME_TAKEN")
+    fake.taken_names.clear()
+    assert _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["phase"] == "done"
+    store.close()

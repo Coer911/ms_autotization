@@ -58,6 +58,7 @@ class FakeMoySklad:
         self.fail_posts: dict[str, int] = {}
         # создать документ и оборвать соединение до ответа
         self.drop_after_create: dict[str, int] = {}
+        self.taken_names: set[str] = set()  # номера, занятые в серии юрлица: создание даёт 3006
         self.after_create: list = []
         self.free_stock: dict[tuple[str, str], float] = {}
         self.positions: dict[str, list[dict]] = {}
@@ -262,6 +263,8 @@ class FakeMoySklad:
         if self.fail_posts.get(type_, 0) > 0:
             self.fail_posts[type_] -= 1
             return error(500, "обрыв соединения")
+        if body.get("name") in self.taken_names:
+            return error(412, "нарушено ограничение уникальности параметра 'name'", 3006)
         id_ = str(uuid.uuid4())
         doc = {
             **meta(type_, id_),

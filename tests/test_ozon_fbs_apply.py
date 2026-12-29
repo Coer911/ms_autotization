@@ -41,6 +41,7 @@ DELIVERED = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 CANCEL = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 ASSEMBLED = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 CODE = "ozon-CCR-100-1-1"
+OZON_AGENT = {**meta("counterparty", AGENT), "id": AGENT}
 
 
 def _settings(path: Path) -> Settings:
@@ -239,7 +240,7 @@ def test_uncertain_post_is_searched_before_next_post(tmp_path):
 def test_existing_topseller_order_is_not_touched(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
-    fake.add_order("100-1-1")
+    fake.add_order("100-1-1", agent=OZON_AGENT)
     try:
         result = _run(store, settings, fake)
     finally:
@@ -248,13 +249,74 @@ def test_existing_topseller_order_is_not_touched(tmp_path):
     assert not any(method in {"POST", "PUT"} for method, _ in fake.calls)
 
 
+def test_ordinary_documents_with_posting_number_do_not_block(tmp_path):
+    """Счётчик МойСклад дал обычному заказу номер вида «отправление + 1», потом Ozon прислал такое отправление."""
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    order = fake.add_order("100-1-1")
+    demand = fake.add_demand("100-1-1")
+    try:
+        result = _run(store, settings, fake)
+        alerts = _alerts(store)
+    finally:
+        store.close()
+    assert result["phase"] == "done" and result["detail"] == DELIVERED_STATE
+    for entity in ("customerorder", "demand"):
+        assert [doc["name"] for doc in fake.db[entity].values() if doc.get("externalCode") == CODE] == ["100-1-1"]
+    assert not any(method == "PUT" and doc["id"] in path for doc in (order, demand) for method, path in fake.calls)
+    assert alerts == []
+
+
+def test_topseller_demand_alone_still_blocks(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    fake.add_demand("100-1-1", agent=OZON_AGENT)
+    try:
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["detail"] == "topseller_exists"
+    assert _posts(fake, "customerorder") == _posts(fake, "demand") == 0
+
+
+def test_loss_mark_without_known_ozon_agent_treats_same_number_as_foreign(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake)
+    try:
+        _run(store, settings, fake)
+        mark_loss(settings, "CCR", "100-1-1")
+        store.conn.execute("DELETE FROM ms_directory WHERE role = 'counterparty'")
+        store.conn.commit()
+        fake.add_order("100-1-1")
+        result = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert result["detail"] == "topseller_exists"
+
+
+def test_number_refused_by_moysklad_is_reported_and_retried(tmp_path):
+    fake = FakeMoySklad()
+    settings, store = _prepare(tmp_path, fake, status="delivered")
+    fake.taken_names.add("100-1-1")
+    try:
+        refused = _run(store, settings, fake)
+        assert (refused["phase"], refused["detail"]) == ("hold", "name_taken_customerorder")
+        assert _alerts(store) == ["NAME_TAKEN"]
+        assert fake.db["customerorder"] == {}
+        fake.taken_names.clear()
+        retried = _run(store, settings, fake)
+    finally:
+        store.close()
+    assert retried["detail"] == DELIVERED_STATE
+
+
 def test_topseller_race_releases_our_reserve(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
 
     def topseller(type_, doc):
         if type_ == "customerorder" and doc["externalCode"] == CODE:
-            fake.add_order("100-1-1")
+            fake.add_order("100-1-1", agent=OZON_AGENT)
 
     fake.after_create.append(topseller)
     try:
@@ -701,7 +763,7 @@ def test_loss_with_topseller_document_releases_our_reserve(tmp_path):
         mark_loss(settings, "CCR", "100-1-1")
         store.conn.execute("DELETE FROM mappings")
         store.conn.commit()
-        fake.add_order("100-1-1")
+        fake.add_order("100-1-1", agent=OZON_AGENT)
         result = _run(store, settings, fake)
     finally:
         store.close()
