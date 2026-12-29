@@ -80,13 +80,13 @@ def fbo_states(settings) -> dict[str, str]:
 
 
 def _states_needed(outcome: str) -> tuple[str, ...]:
-    """Статусы этого шага. Отмена проверяет «ОТМЕНЕН» только если заказ уже есть."""
+    """Статусы этого шага. «Новый» нужен открытому отправлению и созданию заказа."""
     if outcome == "open":
         return ("new",)
     if outcome == "delivering":
-        return ("new", "delivering")
+        return ("delivering",)
     if outcome == "delivered":
-        return ("new", "delivered")
+        return ("delivered",)
     return ()
 
 
@@ -338,6 +338,13 @@ async def _release(ms, order_id: str) -> None:
             await ms.put(f"entity/customerorder/{order_id}/positions/{row['id']}", {"reserve": 0})
 
 
+async def _unpost(ms, demand_id: str) -> None:
+    """Снимаем проведение своей отгрузки: чужая с тем же номером уже списала остаток."""
+    demand = await ms.get(f"entity/demand/{demand_id}")
+    if demand.get("applicable") is True:
+        await ms.put(f"entity/demand/{demand_id}", {"applicable": False})
+
+
 async def _demand_problem(ms, demand: dict, order_id: str, code: str, need: dict[str, int]) -> str:
     if demand.get("externalCode") != code:
         return "foreign"
@@ -385,8 +392,11 @@ async def apply_fbo(
     foreign = await _foreign(ms, "customerorder", number, code, refs["counterparty"])
     foreign_demands = await _foreign(ms, "demand", number, code, refs["counterparty"])
     if foreign or foreign_demands:
-        if order is not None and demand is None and writes:
-            await _release(ms, order_id)
+        if writes:
+            if demand is not None:
+                await _unpost(ms, demand_id)
+            elif order is not None:
+                await _release(ms, order_id)
         return result("hold", "foreign_exists", order_id, demand_id)
 
     if outcome == "unknown":
@@ -397,7 +407,8 @@ async def apply_fbo(
     if order is not None:
         order = await ms.get(f"entity/customerorder/{order_id}")
         mismatch = _order_mismatch(order, refs)
-        if mismatch:
+        # Отмена снимает резерв у своего заказа даже если склад или проект уже сдвинули.
+        if mismatch and outcome != "cancelled":
             return result("hold", f"order_mismatch:{mismatch}", order_id, demand_id)
 
     if outcome == "cancelled":
@@ -426,10 +437,9 @@ async def apply_fbo(
             )
         return result("done", "cancelled", order_id)
 
-    if not states.get("new"):
-        return result("blocked", "state:" + names["new"])
-
     if order is None:
+        if not states.get("new"):
+            return result("blocked", "state:" + names["new"])
         if not writes:
             return result("dry_run", "create_order")
         if stale:
@@ -472,6 +482,17 @@ async def apply_fbo(
     if outcome == "open":
         reserved = held_by_id(await _positions_of(ms, "customerorder", order_id), "reserve")
         detail = "order" if all(reserved.get(ident, 0) >= qty for ident, qty in need.items()) else "order_no_reserve"
+        new_id = states.get("new", "")
+        if not new_id:
+            return result("blocked", "state:" + names["new"], order_id)
+        order = await ms.get(f"entity/customerorder/{order_id}")
+        if _state_id(order) != new_id:
+            if not writes:
+                return result("dry_run", "set_state", order_id)
+            await ms.put(
+                f"entity/customerorder/{order_id}",
+                {"state": _ref("state", new_id, "customerorder/metadata/states")},
+            )
         return result("done", detail, order_id)
 
     want = "delivered" if outcome == "delivered" else "delivering"
@@ -495,6 +516,7 @@ async def apply_fbo(
         body["customerOrder"] = _ref("customerorder", order_id)
         demand_id = (await _create(ms, "demand", body))["id"]
         if await _foreign(ms, "demand", number, code, refs["counterparty"]):
+            await _unpost(ms, demand_id)
             return result("hold", "foreign_race", order_id, demand_id)
 
     order = await ms.get(f"entity/customerorder/{order_id}")

@@ -494,3 +494,54 @@ def test_later_hold_reason_is_alerted(tmp_path):
         "FBO_HOLD:unknown_status:arbitration",
         "FBO_HOLD:foreign_exists",
     ]
+
+
+def test_existing_delivered_order_does_not_need_new_state(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    fake.states["customerorder"] = [
+        row for row in fake.states["customerorder"] if row["name"] != NEW_STATE
+    ]
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "delivered"
+    assert fake.db["customerorder"][order_id]["state"]["name"] == DELIVERED_STATE
+    assert len(fake.db["demand"]) == 1
+
+
+def test_cancel_releases_reserve_after_store_drift(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    fake.db["customerorder"][order_id]["store"] = meta("store", "99999999-9999-9999-9999-999999999999")
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("done", "cancelled")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == CANCEL_STATE
+
+
+def test_open_posting_restores_new_state(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    fake.set_state("customerorder", order_id, CANCEL_STATE)
+    result = _pass(settings, store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"
+    assert fake.db["customerorder"][order_id]["state"]["name"] == NEW_STATE
+
+
+def test_foreign_demand_race_unposts_our_shipment(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    _pass(settings, store, fake, _posting("awaiting_deliver"))
+
+    def plant_foreign(type_, doc):
+        if type_ == "demand":
+            fake.add_demand(NUMBER, agent=OZON_AGENT)
+
+    fake.after_create.append(plant_foreign)
+    result = _pass(settings, store, fake, _posting("delivering"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "foreign_race")
+    ours = [doc for doc in fake.db["demand"].values() if doc.get("externalCode") == fbo_code("CCR", NUMBER)]
+    assert len(ours) == 1 and ours[0]["applicable"] is False
+    assert len(fake.db["demand"]) == 2
