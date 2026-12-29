@@ -86,10 +86,12 @@ class Settings:
     alert_telegram_token: str = ""
     alert_telegram_chat: str = ""
     fbo_since: str = ""
-    fbo_state_new: str = "НОВЫЙ ОЗОН / ФБО /"
-    fbo_state_delivering: str = "ДОСТАВЛЯЕТСЯ / ОЗОН"
+    fbo_state_new: str = "Ожидает сборки  озон / фбо/"
+    fbo_state_ready: str = "Готов к отгрузке / ФБО /"
+    fbo_state_delivering: str = "Доставляется озон ФБО"
     fbo_state_delivered: str = "ДОСТАВЛЕН / ОЗОН"
-    fbo_state_cancel: str = "ОТМЕНЕН"
+    fbo_state_cancel: str = "ОТМЕНЕН / ФБО"
+    fbo_state_return: str = "ВОЗВРАТ / ФБО"
 
     @property
     def fbo_writes_allowed(self) -> bool:
@@ -157,16 +159,24 @@ def load_settings() -> Settings:
         alert_telegram_token=os.environ.get("OZON_ALERT_TELEGRAM_TOKEN", "").strip(),
         alert_telegram_chat=os.environ.get("OZON_ALERT_TELEGRAM_CHAT", "").strip(),
         fbo_since=_checked_since(os.environ.get("OZON_FBO_SINCE", "").strip(), "OZON_FBO_SINCE"),
-        fbo_state_new=_clean_label(os.environ.get("OZON_FBO_STATE_NEW", "НОВЫЙ ОЗОН / ФБО /"), "статус FBO новый")
-        or "НОВЫЙ ОЗОН / ФБО /",
+        fbo_state_new=_clean_label(
+            os.environ.get("OZON_FBO_STATE_NEW", "Ожидает сборки  озон / фбо/"), "статус FBO ожидает сборки",
+        ) or "Ожидает сборки  озон / фбо/",
+        fbo_state_ready=_clean_label(
+            os.environ.get("OZON_FBO_STATE_READY", "Готов к отгрузке / ФБО /"), "статус FBO готов к отгрузке",
+        ) or "Готов к отгрузке / ФБО /",
         fbo_state_delivering=_clean_label(
-            os.environ.get("OZON_FBO_STATE_DELIVERING", "ДОСТАВЛЯЕТСЯ / ОЗОН"), "статус FBO доставляется",
-        ) or "ДОСТАВЛЯЕТСЯ / ОЗОН",
+            os.environ.get("OZON_FBO_STATE_DELIVERING", "Доставляется озон ФБО"), "статус FBO доставляется",
+        ) or "Доставляется озон ФБО",
         fbo_state_delivered=_clean_label(
             os.environ.get("OZON_FBO_STATE_DELIVERED", "ДОСТАВЛЕН / ОЗОН"), "статус FBO доставлен",
         ) or "ДОСТАВЛЕН / ОЗОН",
-        fbo_state_cancel=_clean_label(os.environ.get("OZON_FBO_STATE_CANCEL", "ОТМЕНЕН"), "статус FBO отменён")
-        or "ОТМЕНЕН",
+        fbo_state_cancel=_clean_label(
+            os.environ.get("OZON_FBO_STATE_CANCEL", "ОТМЕНЕН / ФБО"), "статус FBO отменён",
+        ) or "ОТМЕНЕН / ФБО",
+        fbo_state_return=_clean_label(
+            os.environ.get("OZON_FBO_STATE_RETURN", "ВОЗВРАТ / ФБО"), "статус FBO возврат",
+        ) or "ВОЗВРАТ / ФБО",
     )
     if settings.pilot_posting and settings.write_since:
         raise OzonError("OZON_PILOT_POSTING и OZON_WRITE_SINCE вместе не задаются: выберите один режим", "BAD_WRITE_MODE")

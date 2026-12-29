@@ -1,15 +1,20 @@
 """FBO → МойСклад: заказ покупателя на отправление, отгрузка когда Ozon уже везёт.
 
-Товар FBO лежит на складе Ozon, сборки на нашем складе нет. Схема как у уже
-существующих posting-заказов проекта FBO:
-- новое отправление → заказ «НОВЫЙ ОЗОН / ФБО /» с резервом;
-- delivering или delivered → проведённая отгрузка, статус «ДОСТАВЛЯЕТСЯ / ОЗОН»
-  или «ДОСТАВЛЕН / ОЗОН»;
-- отмена до отгрузки снимает резерв и ставит «ОТМЕНЕН».
+Товар FBO лежит на складе Ozon, сборки на нашем складе нет. Статусы — отдельные
+имена справочника, не статусы FBS:
+- awaiting_packaging → «Ожидает сборки  озон / фбо/» с резервом;
+- awaiting_deliver → «Готов к отгрузке / ФБО /», отгрузки ещё нет;
+- delivering → проведённая отгрузка и «Доставляется озон ФБО»;
+- delivered → «ДОСТАВЛЕН / ОЗОН»;
+- отмена до отгрузки снимает резерв и ставит «ОТМЕНЕН / ФБО»;
+- возврат на склад ставит «ВОЗВРАТ / ФБО» и остаётся в hold.
 
-Имена статусов задаются окружением: в справочнике они другие, чем у FBS и чем
-у пакетных документов FBO. Чужой документ с тем же номером и контрагентом Ozon
-не трогаем и второй не создаём. Свой документ узнаётся по externalCode
+«ПОТЕРЯЛИ / ФБО /», «ВОЗВРАЩЕН НА ПВЗ / ФБО» и «ВЫПОЛНЕН /FBO» ставит сотрудник:
+у отправления Ozon нет надёжного сигнала потери, возврата на ПВЗ и выплаты.
+Если заказ уже в одном из этих статусов, автоматика его не двигает.
+
+Имена статусов задаются окружением. Чужой документ с тем же номером и контрагентом
+Ozon не трогаем и второй не создаём. Свой документ узнаётся по externalCode
 ozon-fbo-<кабинет>-<номер>. После обрыва POST документ ищется по нему.
 
 Запись только при OZON_FBO_ENABLED=1, OZON_DRY_RUN=0 и для отправлений с OZON_FBO_SINCE.
@@ -60,10 +65,19 @@ CANCELLED = frozenset({"cancelled"})
 DELIVERED_SUB = frozenset({"posting_delivered", "posting_received", "posting_conditionally_delivered"})
 KNOWN = OPEN | SHIPPED | CANCELLED
 FINAL = frozenset({"delivered", "cancelled", "cancelled_without_order"})
-DEFAULT_NEW = "НОВЫЙ ОЗОН / ФБО /"
-DEFAULT_DELIVERING = "ДОСТАВЛЯЕТСЯ / ОЗОН"
+# В справочнике между «сборки» и «озон» два пробела. Одинарный пробел — другое имя.
+DEFAULT_NEW = "Ожидает сборки  озон / фбо/"
+DEFAULT_READY = "Готов к отгрузке / ФБО /"
+DEFAULT_DELIVERING = "Доставляется озон ФБО"
 DEFAULT_DELIVERED = "ДОСТАВЛЕН / ОЗОН"
-DEFAULT_CANCEL = "ОТМЕНЕН"
+DEFAULT_CANCEL = "ОТМЕНЕН / ФБО"
+DEFAULT_RETURN = "ВОЗВРАТ / ФБО"
+# Эти статусы автоматика не ставит и не снимает: их выбирает сотрудник.
+STAFF_STATES = (
+    "ПОТЕРЯЛИ / ФБО /",
+    "ВОЗВРАЩЕН НА ПВЗ / ФБО",
+    "ВЫПОЛНЕН /FBO",
+)
 
 
 def fbo_code(account_id: str, posting_number: str) -> str:
@@ -73,21 +87,29 @@ def fbo_code(account_id: str, posting_number: str) -> str:
 def fbo_states(settings) -> dict[str, str]:
     return {
         "new": settings.fbo_state_new or DEFAULT_NEW,
+        "ready": settings.fbo_state_ready or DEFAULT_READY,
         "delivering": settings.fbo_state_delivering or DEFAULT_DELIVERING,
         "delivered": settings.fbo_state_delivered or DEFAULT_DELIVERED,
         "cancel": settings.fbo_state_cancel or DEFAULT_CANCEL,
+        "return": settings.fbo_state_return or DEFAULT_RETURN,
     }
 
 
 def _states_needed(outcome: str) -> tuple[str, ...]:
-    """Статусы этого шага. «Новый» нужен открытому отправлению и созданию заказа."""
-    if outcome == "open":
+    """Статус этого шага. Создание заказа берёт статус текущего отправления."""
+    if outcome == "packaging":
         return ("new",)
+    if outcome == "ready":
+        return ("ready",)
     if outcome == "delivering":
         return ("delivering",)
     if outcome == "delivered":
         return ("delivered",)
     return ()
+
+
+def _open_key(outcome: str) -> str:
+    return "new" if outcome == "packaging" else "ready"
 
 
 def _alert_code(phase: str, detail: str) -> str:
@@ -104,8 +126,10 @@ def outcome_of(status: str, substatus: str) -> str:
         return "returned"
     if status == "delivering":
         return "delivering"
-    if status in OPEN:
-        return "open"
+    if status == "awaiting_deliver":
+        return "ready"
+    if status == "awaiting_packaging":
+        return "packaging"
     return "unknown"
 
 
@@ -332,6 +356,18 @@ async def _state_ids(ms, names: dict[str, str]) -> tuple[dict[str, str], list[st
     return found, missing
 
 
+async def _staff_ids(ms) -> dict[str, str]:
+    """Статусы сотрудника: id → имя. Нет имени в справочнике — этот статус просто не узнаём."""
+    meta = await ms.metadata("customerorder")
+    rows = meta.get("states") if isinstance(meta, dict) else None
+    found: dict[str, str] = {}
+    for name in STAFF_STATES:
+        matched = [row for row in (rows or []) if isinstance(row, dict) and row.get("name") == name and row.get("id")]
+        if len(matched) == 1:
+            found[matched[0]["id"]] = name
+    return found
+
+
 async def _release(ms, order_id: str) -> None:
     for row in await _positions_of(ms, "customerorder", order_id):
         if float(row.get("reserve") or 0) > 0:
@@ -368,7 +404,7 @@ def _order_mismatch(order: dict, refs: dict) -> str:
 
 async def apply_fbo(
     settings, account, posting: dict, refs: dict, lines: list[dict], ms, writes: bool,
-    stale: str = "", states: dict[str, str] | None = None,
+    stale: str = "", states: dict[str, str] | None = None, staff: dict[str, str] | None = None,
 ) -> dict:
     number = posting["posting_number"]
     status = posting["status"]
@@ -376,6 +412,7 @@ async def apply_fbo(
     code = fbo_code(account.id, number)
     names = fbo_states(settings)
     states = states or {}
+    staff = staff or {}
 
     def result(phase: str, detail: str, order_id: str = "", demand_id: str = "") -> dict:
         return {"posting_number": number, "phase": phase, "detail": detail,
@@ -401,8 +438,6 @@ async def apply_fbo(
 
     if outcome == "unknown":
         return result("hold", f"unknown_status:{status}", order_id, demand_id)
-    if outcome == "returned":
-        return result("hold", "returned", order_id, demand_id)
 
     if order is not None:
         order = await ms.get(f"entity/customerorder/{order_id}")
@@ -410,6 +445,33 @@ async def apply_fbo(
         # Отмена снимает резерв у своего заказа даже если склад или проект уже сдвинули.
         if mismatch and outcome != "cancelled":
             return result("hold", f"order_mismatch:{mismatch}", order_id, demand_id)
+        current = _state_id(order)
+        return_id = states.get("return", "")
+        parked = staff.get(current, "")
+        if return_id and current == return_id and outcome != "returned":
+            parked = names["return"]
+        if parked:
+            return result("hold", f"staff_state:{parked}", order_id, demand_id)
+
+    if outcome == "returned":
+        if order is None:
+            return result("hold", "returned")
+        return_id = states.get("return", "")
+        if not return_id:
+            return result("blocked", "state:" + names["return"], order_id, demand_id)
+        if not writes:
+            return result("dry_run", "returned", order_id, demand_id)
+        if stale:
+            return result("blocked", stale, order_id, demand_id)
+        # До отгрузки резерв больше не нужен. Проведённую отгрузку сами не снимаем.
+        if demand is None:
+            await _release(ms, order_id)
+        if _state_id(order) != return_id:
+            await ms.put(
+                f"entity/customerorder/{order_id}",
+                {"state": _ref("state", return_id, "customerorder/metadata/states")},
+            )
+        return result("hold", "returned", order_id, demand_id)
 
     if outcome == "cancelled":
         if demand is not None:
@@ -438,8 +500,10 @@ async def apply_fbo(
         return result("done", "cancelled", order_id)
 
     if order is None:
-        if not states.get("new"):
-            return result("blocked", "state:" + names["new"])
+        create_key = _open_key(outcome) if outcome in {"packaging", "ready"} else outcome
+        if create_key not in {"new", "ready", "delivering", "delivered"} or not states.get(create_key):
+            missing_name = names.get(create_key, names["new"])
+            return result("blocked", "state:" + missing_name)
         if not writes:
             return result("dry_run", "create_order")
         if stale:
@@ -448,7 +512,7 @@ async def apply_fbo(
         free = await free_stock(ms, refs["store"], list(need))
         short = [ident for ident, qty in need.items() if free.get(ident, 0) < qty]
         order = await _create(ms, "customerorder", _body(
-            code, number, refs, lines, reserve=not short, state_id=states["new"],
+            code, number, refs, lines, reserve=not short, state_id=states[create_key],
         ))
         order_id = order["id"]
         if await _foreign(ms, "customerorder", number, code, refs["counterparty"]):
@@ -479,19 +543,20 @@ async def apply_fbo(
                             {"reserve": line["quantity"]},
                         )
 
-    if outcome == "open":
+    if outcome in {"packaging", "ready"}:
         reserved = held_by_id(await _positions_of(ms, "customerorder", order_id), "reserve")
         detail = "order" if all(reserved.get(ident, 0) >= qty for ident, qty in need.items()) else "order_no_reserve"
-        new_id = states.get("new", "")
-        if not new_id:
-            return result("blocked", "state:" + names["new"], order_id)
+        open_key = _open_key(outcome)
+        open_id = states.get(open_key, "")
+        if not open_id:
+            return result("blocked", "state:" + names[open_key], order_id)
         order = await ms.get(f"entity/customerorder/{order_id}")
-        if _state_id(order) != new_id:
+        if _state_id(order) != open_id:
             if not writes:
                 return result("dry_run", "set_state", order_id)
             await ms.put(
                 f"entity/customerorder/{order_id}",
-                {"state": _ref("state", new_id, "customerorder/metadata/states")},
+                {"state": _ref("state", open_id, "customerorder/metadata/states")},
             )
         return result("done", detail, order_id)
 
@@ -556,8 +621,10 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
     owner = owner_id()
     names = fbo_states(settings)
     states: dict[str, str] = {}
+    staff: dict[str, str] = {}
     if ms is not None:
         states, _ = await _state_ids(ms, names)
+        staff = await _staff_ids(ms)
     out: list[dict] = []
     for row in store.fbo_postings(account.id):
         posting = dict(row)
@@ -576,7 +643,7 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
             res = {"posting_number": number, "phase": "blocked", "detail": "directory:" + ",".join(missing)}
         elif need_states:
             res = {"posting_number": number, "phase": "blocked", "detail": "state:" + ",".join(need_states)}
-        elif blockers and outcome != "cancelled":
+        elif blockers and outcome not in {"cancelled", "returned"}:
             res = {"posting_number": number, "phase": "blocked", "detail": ",".join(blockers)}
         elif ms is None:
             res = {"posting_number": number, "phase": "blocked", "detail": "no_client"}
@@ -587,7 +654,7 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
                 out.append({"posting_number": number, "phase": "busy", "detail": "lease"})
                 continue
             try:
-                res = await apply_fbo(settings, account, posting, refs, lines, ms, writes, stale, states)
+                res = await apply_fbo(settings, account, posting, refs, lines, ms, writes, stale, states, staff)
             except Exception as error:
                 code = error.code if isinstance(error, OzonError) else type(error).__name__
                 phase = "hold" if code == "NAME_TAKEN" else "failed"

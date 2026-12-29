@@ -63,10 +63,13 @@ def _poster(*postings):
     return post
 
 
-NEW_STATE = "НОВЫЙ ОЗОН / ФБО /"
-DELIVERING_STATE = "ДОСТАВЛЯЕТСЯ / ОЗОН"
+NEW_STATE = "Ожидает сборки  озон / фбо/"
+READY_STATE = "Готов к отгрузке / ФБО /"
+DELIVERING_STATE = "Доставляется озон ФБО"
 DELIVERED_STATE = "ДОСТАВЛЕН / ОЗОН"
-CANCEL_STATE = "ОТМЕНЕН"
+CANCEL_STATE = "ОТМЕНЕН / ФБО"
+RETURN_STATE = "ВОЗВРАТ / ФБО"
+LOST_STATE = "ПОТЕРЯЛИ / ФБО /"
 OZON_AGENT = {**meta("counterparty", AGENT), "id": AGENT}
 
 
@@ -77,6 +80,9 @@ def _fake() -> FakeMoySklad:
         ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2", DELIVERING_STATE),
         ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3", DELIVERED_STATE),
         ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa4", CANCEL_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa5", READY_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa6", RETURN_STATE),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa7", LOST_STATE),
     ):
         fake.states["customerorder"].append({
             **meta("state", ident, "customerorder/metadata/states"),
@@ -144,7 +150,7 @@ def test_new_posting_creates_order_with_reserve_on_fbo_store(tmp_path):
     assert order["store"]["meta"]["href"].endswith(STORE_ID)
     assert order["project"]["meta"]["href"].endswith(PROJECT)
     assert order["salesChannel"]["meta"]["href"].endswith(CHANNEL)
-    assert order["state"]["name"] == NEW_STATE
+    assert order["state"]["name"] == READY_STATE
     [position] = fake.position_rows(order["id"])
     assert (position["quantity"], position["reserve"], position["price"]) == (2, 2, 45050)
     assert fake.db["demand"] == {}
@@ -270,6 +276,11 @@ def test_settings_read_fbo_route(monkeypatch):
     assert settings.fbo_writes_allowed
     assert settings.fbo_open("2026-12-21T09:00:00+03:00")
     assert not settings.fbo_open("2026-12-20T23:59:00+03:00")
+    assert settings.fbo_state_new == "Ожидает сборки  озон / фбо/"
+    assert settings.fbo_state_ready == "Готов к отгрузке / ФБО /"
+    assert settings.fbo_state_delivering == "Доставляется озон ФБО"
+    assert settings.fbo_state_cancel == "ОТМЕНЕН / ФБО"
+    assert settings.fbo_state_return == "ВОЗВРАТ / ФБО"
 
 
 def test_missing_delivered_state_holds_after_demand(tmp_path):
@@ -501,7 +512,7 @@ def test_existing_delivered_order_does_not_need_new_state(tmp_path):
     settings = _settings(tmp_path / "ozon.sqlite3")
     order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
     fake.states["customerorder"] = [
-        row for row in fake.states["customerorder"] if row["name"] != NEW_STATE
+        row for row in fake.states["customerorder"] if row["name"] not in {NEW_STATE, READY_STATE}
     ]
     result = _pass(settings, store, fake, _posting("delivered"))
     assert result[0]["detail"] == "delivered"
@@ -527,7 +538,7 @@ def test_open_posting_restores_new_state(tmp_path):
     fake.set_state("customerorder", order_id, CANCEL_STATE)
     result = _pass(settings, store, fake, _posting("awaiting_deliver"))
     assert result[0]["phase"] == "done"
-    assert fake.db["customerorder"][order_id]["state"]["name"] == NEW_STATE
+    assert fake.db["customerorder"][order_id]["state"]["name"] == READY_STATE
 
 
 def test_foreign_demand_race_unposts_our_shipment(tmp_path):
@@ -545,3 +556,81 @@ def test_foreign_demand_race_unposts_our_shipment(tmp_path):
     ours = [doc for doc in fake.db["demand"].values() if doc.get("externalCode") == fbo_code("CCR", NUMBER)]
     assert len(ours) == 1 and ours[0]["applicable"] is False
     assert len(fake.db["demand"]) == 2
+
+
+def test_packaging_then_ready_moves_state_without_demand(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == NEW_STATE
+    assert "  " in NEW_STATE
+    result = _pass(settings, store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done"
+    assert fake.db["customerorder"][order_id]["state"]["name"] == READY_STATE
+    assert fake.db["demand"] == {}
+
+
+def test_first_seen_delivered_does_not_need_open_states(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    fake.states["customerorder"] = [
+        row for row in fake.states["customerorder"] if row["name"] not in {NEW_STATE, READY_STATE}
+    ]
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("delivered"))
+    assert result[0]["detail"] == "delivered"
+    assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == DELIVERED_STATE
+
+
+def test_staff_lost_state_is_not_overwritten(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("delivering"))[0]["ms_order_id"]
+    fake.set_state("customerorder", order_id, LOST_STATE)
+    result = _pass(settings, store, fake, _posting("delivered"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "staff_state:" + LOST_STATE)
+    assert fake.db["customerorder"][order_id]["state"]["name"] == LOST_STATE
+    assert fake.db["demand"][result[0]["ms_demand_id"]]["applicable"] is True
+
+
+def test_return_sets_return_state_and_keeps_demand(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    moved = _pass(settings, store, fake, _posting("delivering"))[0]
+    posting = _posting("delivering")
+    posting["substatus"] = "posting_returned_to_warehouse"
+    result = _pass(settings, store, fake, posting)
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "returned")
+    assert fake.db["customerorder"][moved["ms_order_id"]]["state"]["name"] == RETURN_STATE
+    assert fake.db["demand"][moved["ms_demand_id"]]["applicable"] is True
+    again = _pass(settings, store, fake, posting)
+    assert (again[0]["phase"], again[0]["detail"]) == ("hold", "returned")
+    assert fake.db["customerorder"][moved["ms_order_id"]]["state"]["name"] == RETURN_STATE
+
+
+def test_return_before_demand_releases_reserve(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    posting = _posting("awaiting_packaging")
+    posting["substatus"] = "posting_returned_to_warehouse"
+    result = _pass(settings, store, fake, posting)
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "returned")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == RETURN_STATE
+    assert fake.db["demand"] == {}
+
+
+def test_fbs_cancel_state_is_not_used(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_packaging"))[0]["ms_order_id"]
+    fake.states["customerorder"] = [
+        row for row in fake.states["customerorder"] if row["name"] != CANCEL_STATE
+    ]
+    fake.states["customerorder"].append({
+        **meta("state", "cccccccc-cccc-cccc-cccc-cccccccccccc", "customerorder/metadata/states"),
+        "id": "cccccccc-cccc-cccc-cccc-cccccccccccc", "name": "ОТМЕНЕН", "stateType": "Regular", "color": 1,
+    })
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert result[0]["phase"] == "blocked" and result[0]["detail"] == "state:" + CANCEL_STATE
+    assert fake.db["customerorder"][order_id]["state"]["name"] == NEW_STATE
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [2]

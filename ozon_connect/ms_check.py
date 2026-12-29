@@ -52,10 +52,12 @@ async def collect_directory(ms, accounts, checked_at: str, fbo_states: tuple[str
     state_names = list(ORDER_STATES)
     if any(account.route.fbo_ready for account in accounts):
         state_names.extend(fbo_states or (
-            "НОВЫЙ ОЗОН / ФБО /",
-            "ДОСТАВЛЯЕТСЯ / ОЗОН",
+            "Ожидает сборки  озон / фбо/",
+            "Готов к отгрузке / ФБО /",
+            "Доставляется озон ФБО",
             "ДОСТАВЛЕН / ОЗОН",
-            "ОТМЕНЕН",
+            "ОТМЕНЕН / ФБО",
+            "ВОЗВРАТ / ФБО",
         ))
     state_matches = {name: match_named(state_list, name) for name in dict.fromkeys(state_names)}
     for account in accounts:
@@ -115,9 +117,11 @@ async def _collect_with_client(settings, checked_at: str) -> list[dict]:
 def _fbo_state_names(settings) -> tuple[str, ...]:
     return (
         settings.fbo_state_new,
+        settings.fbo_state_ready,
         settings.fbo_state_delivering,
         settings.fbo_state_delivered,
         settings.fbo_state_cancel,
+        settings.fbo_state_return,
     )
 
 
