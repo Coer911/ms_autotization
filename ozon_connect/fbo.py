@@ -31,6 +31,7 @@ from ozon_connect.fbs_apply import (
     _stamp,
     _uncertain,
     kopecks,
+    name_taken,
     owner_id,
 )
 from ozon_connect.fbs_events import _poll_lines, _text
@@ -225,6 +226,8 @@ async def _create(ms, entity: str, body: dict) -> dict:
     try:
         return await ms.post(f"entity/{entity}", body, retry=False)
     except Exception as error:
+        if name_taken(error):
+            raise OzonError(f"{entity}: номер занят другим документом", "NAME_TAKEN") from None
         if not _uncertain(error):
             raise
         found = await _ours(ms, entity, body["externalCode"])
