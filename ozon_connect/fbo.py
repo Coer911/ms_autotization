@@ -79,6 +79,22 @@ def fbo_states(settings) -> dict[str, str]:
     }
 
 
+def _states_needed(outcome: str) -> tuple[str, ...]:
+    """Статусы этого шага. Отмена проверяет «ОТМЕНЕН» только если заказ уже есть."""
+    if outcome == "open":
+        return ("new",)
+    if outcome == "delivering":
+        return ("new", "delivering")
+    if outcome == "delivered":
+        return ("new", "delivered")
+    return ()
+
+
+def _alert_code(phase: str, detail: str) -> str:
+    """Один код на причину: повтор той же фазы с другим detail снова уходит в Telegram."""
+    return f"FBO_{phase.upper()}:{detail}"[:200]
+
+
 def outcome_of(status: str, substatus: str) -> str:
     if status == "delivered" or substatus in DELIVERED_SUB:
         return "delivered"
@@ -516,10 +532,10 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
     mappings = store.load_mappings(account.id)
     writes = settings.fbo_writes_allowed
     owner = owner_id()
+    names = fbo_states(settings)
     states: dict[str, str] = {}
-    state_missing: list[str] = []
     if ms is not None:
-        states, state_missing = await _state_ids(ms, fbo_states(settings))
+        states, _ = await _state_ids(ms, names)
     out: list[dict] = []
     for row in store.fbo_postings(account.id):
         posting = dict(row)
@@ -533,10 +549,11 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
         stale = ""
         if writes and outcome != "cancelled":
             stale = _snapshot_stale(posting, now) or _map_stale(store, account.id, lines, now)
+        need_states = [names[key] for key in _states_needed(outcome) if key not in states] if ms is not None else []
         if missing:
             res = {"posting_number": number, "phase": "blocked", "detail": "directory:" + ",".join(missing)}
-        elif state_missing:
-            res = {"posting_number": number, "phase": "blocked", "detail": "state:" + ",".join(state_missing)}
+        elif need_states:
+            res = {"posting_number": number, "phase": "blocked", "detail": "state:" + ",".join(need_states)}
         elif blockers and outcome != "cancelled":
             res = {"posting_number": number, "phase": "blocked", "detail": ",".join(blockers)}
         elif ms is None:
@@ -558,7 +575,7 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
         store.save_fbo_result(account.id, number, res, now)
         if alert is not None and writes and res["phase"] in {"hold", "failed", "blocked"}:
             await alert(
-                store, settings, account.id, number, res["phase"].upper(),
+                store, settings, account.id, number, _alert_code(res["phase"], res["detail"]),
                 f"{account.id} {number}: {res['detail']}", now,
             )
         out.append(res)

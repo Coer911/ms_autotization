@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from hub.moysklad.client import MoySklad
+from ozon_connect.alerts import send_alert
 from ozon_connect.fbo import apply_account, fbo_code, fbo_once, pull_fbo
 from ozon_connect.mapping import Link
 from ozon_connect.settings import Account, Route, Settings
@@ -445,3 +446,51 @@ def test_custom_delivered_state_name(tmp_path):
     result = _pass(settings, store, fake, _posting("delivered"))
     assert result[0]["detail"] == "delivered"
     assert fake.db["customerorder"][result[0]["ms_order_id"]]["state"]["name"] == "ВЫПОЛНЕН /FBO"
+
+
+def test_cancel_runs_when_other_states_missing(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    order_id = _pass(settings, store, fake, _posting("awaiting_deliver"))[0]["ms_order_id"]
+    fake.states["customerorder"] = [
+        row for row in fake.states["customerorder"] if row["name"] == CANCEL_STATE
+    ]
+    result = _pass(settings, store, fake, _posting("cancelled"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("done", "cancelled")
+    assert [row["reserve"] for row in fake.position_rows(order_id)] == [0]
+    assert fake.db["customerorder"][order_id]["state"]["name"] == CANCEL_STATE
+
+
+def test_open_posting_does_not_need_delivered_state(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    fake.states["customerorder"] = [
+        row for row in fake.states["customerorder"] if row["name"] != DELIVERED_STATE
+    ]
+    result = _pass(_settings(tmp_path / "ozon.sqlite3"), store, fake, _posting("awaiting_deliver"))
+    assert result[0]["phase"] == "done" and result[0]["detail"] == "order"
+
+
+def test_later_hold_reason_is_alerted(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("arbitration")), since=settings.fbo_since)
+
+    async def go():
+        ms = MoySklad("test-token", transport=fake.transport(), retries=1, rps=20)
+        try:
+            return await apply_account(settings, store, settings.accounts[0], ms, NOW, alert=send_alert)
+        finally:
+            await ms.close()
+
+    first = asyncio.run(go())
+    assert first[0]["detail"] == "unknown_status:arbitration"
+    fake.add_order(NUMBER, agent=OZON_AGENT)
+    pull_fbo(store, settings.accounts[0], MOMENT, _poster(_posting("awaiting_deliver")), since=settings.fbo_since)
+    second = asyncio.run(go())
+    assert second[0]["detail"] == "foreign_exists"
+    asyncio.run(go())
+    codes = [row["code"] for row in store.conn.execute("SELECT code FROM fbs_alerts ORDER BY id")]
+    assert codes == [
+        "FBO_HOLD:unknown_status:arbitration",
+        "FBO_HOLD:foreign_exists",
+    ]
