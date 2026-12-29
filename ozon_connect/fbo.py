@@ -430,9 +430,10 @@ async def apply_fbo(
     foreign_demands = await _foreign(ms, "demand", number, code, refs["counterparty"])
     if foreign or foreign_demands:
         if writes:
-            if demand is not None:
+            # Чужой заказ остаток не списывает. Снимаем проведение только если есть чужая отгрузка.
+            if foreign_demands and demand is not None:
                 await _unpost(ms, demand_id)
-            elif order is not None:
+            elif demand is None and order is not None:
                 await _release(ms, order_id)
         return result("hold", "foreign_exists", order_id, demand_id)
 
@@ -544,6 +545,9 @@ async def apply_fbo(
                         )
 
     if outcome in {"packaging", "ready"}:
+        # Отправление снова открыто, а отгрузка уже есть: статус назад не двигаем.
+        if demand is not None:
+            return result("hold", "open_after_demand", order_id, demand_id)
         reserved = held_by_id(await _positions_of(ms, "customerorder", order_id), "reserve")
         detail = "order" if all(reserved.get(ident, 0) >= qty for ident, qty in need.items()) else "order_no_reserve"
         open_key = _open_key(outcome)

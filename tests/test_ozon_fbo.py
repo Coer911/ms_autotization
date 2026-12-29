@@ -619,6 +619,27 @@ def test_return_before_demand_releases_reserve(tmp_path):
     assert fake.db["demand"] == {}
 
 
+def test_foreign_order_does_not_unpost_our_shipment(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    moved = _pass(settings, store, fake, _posting("delivering"))[0]
+    fake.add_order(NUMBER, agent=OZON_AGENT)
+    result = _pass(settings, store, fake, _posting("delivering"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "foreign_exists")
+    assert fake.db["demand"][moved["ms_demand_id"]]["applicable"] is True
+    assert fake.db["customerorder"][moved["ms_order_id"]]["state"]["name"] == DELIVERING_STATE
+
+
+def test_open_snapshot_does_not_reopen_shipped_order(tmp_path):
+    fake, store = _fake(), _store(tmp_path)
+    settings = _settings(tmp_path / "ozon.sqlite3")
+    moved = _pass(settings, store, fake, _posting("delivering"))[0]
+    result = _pass(settings, store, fake, _posting("awaiting_deliver"))
+    assert (result[0]["phase"], result[0]["detail"]) == ("hold", "open_after_demand")
+    assert fake.db["customerorder"][moved["ms_order_id"]]["state"]["name"] == DELIVERING_STATE
+    assert fake.db["demand"][moved["ms_demand_id"]]["applicable"] is True
+
+
 def test_fbs_cancel_state_is_not_used(tmp_path):
     fake, store = _fake(), _store(tmp_path)
     settings = _settings(tmp_path / "ozon.sqlite3")
