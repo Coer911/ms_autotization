@@ -402,6 +402,20 @@ def test_expired_lease_is_taken_over(tmp_path):
         store.close()
 
 
+def test_only_current_owner_renews_lease(tmp_path):
+    store = Store(tmp_path / "ozon.sqlite3")
+    try:
+        assert store.take_lease("CCR", "1", "a", NOW, "2026-12-16T12:10:00Z")
+        assert store.renew_lease("CCR", "1", "a", "2026-12-16T12:20:00Z")
+        assert not store.take_lease("CCR", "1", "b", "2026-12-16T12:15:00Z", "2026-12-16T12:25:00Z")
+        assert store.take_lease("CCR", "1", "b", "2026-12-16T12:21:00Z", "2026-12-16T12:31:00Z")
+        assert not store.renew_lease("CCR", "1", "a", "2026-12-16T12:40:00Z")
+        store.drop_lease("CCR", "1", "b")
+        assert not store.renew_lease("CCR", "1", "a", "2026-12-16T12:40:00Z")
+    finally:
+        store.close()
+
+
 def test_cancel_before_shipment_clears_reserve(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake)
@@ -656,18 +670,8 @@ def test_lost_lease_stops_before_write(tmp_path):
     fake = FakeMoySklad()
     settings, store = _prepare(tmp_path, fake, status="delivered")
 
-    def steal(*args, **kwargs):
-        return False
-
     try:
-        real = store.take_lease
-        calls = []
-
-        def take(*args, **kwargs):
-            calls.append(args)
-            return real(*args, **kwargs) if len(calls) == 1 else steal()
-
-        store.take_lease = take
+        store.renew_lease = lambda *args: False
         result = _run(store, settings, fake)
     finally:
         store.close()

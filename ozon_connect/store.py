@@ -535,6 +535,15 @@ class Store:
             self.conn.rollback()
             raise
 
+    def renew_lease(self, account_id: str, posting_number: str, owner: str, until: str) -> bool:
+        """Продлить только свою аренду. Строки нет — её уже забирали и сняли, документ мог появиться."""
+        cursor = self.conn.execute(
+            "UPDATE fbs_lease SET expires_at = ? WHERE account_id = ? AND posting_number = ? AND owner = ?",
+            (until, account_id, posting_number, owner),
+        )
+        self.conn.commit()
+        return cursor.rowcount == 1
+
     def drop_lease(self, account_id: str, posting_number: str, owner: str) -> None:
         self.conn.execute(
             "DELETE FROM fbs_lease WHERE account_id = ? AND posting_number = ? AND owner = ?",

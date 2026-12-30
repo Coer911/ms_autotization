@@ -148,12 +148,8 @@ def test_second_pass_at_the_same_time_waits(flow, entity):
 
 
 @pytest.mark.parametrize("entity", ENTITIES)
-def test_second_pass_during_slow_first_one(flow, entity, request):
+def test_second_pass_during_slow_first_one(flow, entity):
     """Первый проход идёт дольше аренды: до создания документа прошло 11 минут."""
-    if isinstance(flow, Fbo):
-        request.node.add_marker(pytest.mark.xfail(
-            strict=True, raises=AssertionError, reason="FBO не продлевает аренду перед записью: возможен дубль",
-        ))
     phases: list[str] = []
     second = _second_pass_during_create(flow, entity, flow.after_lease, phases)
 
@@ -163,6 +159,22 @@ def test_second_pass_during_slow_first_one(flow, entity, request):
 
     first = _run(flow, flow.now, slow)
     assert (first, phases) == ("done", ["started", "busy"])
+    _assert_one_order_and_demand(flow)
+
+
+@pytest.mark.parametrize("entity", ENTITIES)
+def test_second_pass_finished_while_first_was_stuck(flow, entity):
+    """Второй проход забрал просроченную аренду, всё создал и снял её. Первый проснулся со старым поиском."""
+    phases: list[str] = []
+
+    async def before(request):
+        if request.method == "GET" and request.url.path.endswith(f"/entity/{entity}") and not phases:
+            old_answer = flow.fake.handle(request)
+            phases.append(await _pass(flow, flow.after_lease))
+            return old_answer
+
+    assert _run(flow, flow.now, before) == "busy"
+    assert phases == ["done"]
     _assert_one_order_and_demand(flow)
 
 

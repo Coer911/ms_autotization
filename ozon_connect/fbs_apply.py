@@ -276,8 +276,8 @@ class _Run:
         ]
 
     def renew(self) -> None:
-        now = datetime.now(UTC)
-        if not self.store.take_lease(self.account_id, self.number, self.owner, _stamp(now), _stamp(now + LEASE)):
+        until = _stamp(datetime.now(UTC) + LEASE)
+        if not self.store.renew_lease(self.account_id, self.number, self.owner, until):
             raise LeaseLost()
 
     async def put(self, path: str, body: dict) -> dict:
