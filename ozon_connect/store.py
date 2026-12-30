@@ -211,6 +211,7 @@ CREATE TABLE IF NOT EXISTS fbo_postings (
     account_id TEXT NOT NULL COLLATE BINARY,
     posting_number TEXT NOT NULL COLLATE BINARY,
     status TEXT NOT NULL,
+    substatus TEXT NOT NULL DEFAULT '',
     in_process_at TEXT NOT NULL,
     lines_json TEXT NOT NULL,
     observed_at TEXT NOT NULL,
@@ -264,6 +265,13 @@ def _widen_directory(conn: sqlite3.Connection) -> None:
     )
 
 
+def _widen_fbo(conn: sqlite3.Connection) -> None:
+    """Старые базы FBO не хранили подстатус: delivered мог прийти только им."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(fbo_postings)")}
+    if cols and "substatus" not in cols:
+        conn.execute("ALTER TABLE fbo_postings ADD COLUMN substatus TEXT NOT NULL DEFAULT ''")
+
+
 def own_db_files(path: Path) -> None:
     """Если команда запущена от root (docker exec мимо entrypoint), отдать файлы uid 10001.
 
@@ -295,6 +303,7 @@ class Store:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(_SCHEMA)
         _widen_directory(self.conn)
+        _widen_fbo(self.conn)
         self.conn.executemany(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
             ((1, "schema"), (2, "fbs-inbox"), (3, "fbs-queue"), (4, "ms-directory"), (5, "fbo-postings")),
@@ -806,15 +815,21 @@ class Store:
     def save_fbo(self, account_id: str, row: dict, observed_at: str) -> None:
         self.conn.execute(
             """
-            INSERT INTO fbo_postings (account_id, posting_number, status, in_process_at, lines_json, observed_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO fbo_postings (
+                account_id, posting_number, status, substatus, in_process_at, lines_json, observed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (account_id, posting_number) DO UPDATE SET
                 status = excluded.status,
+                substatus = excluded.substatus,
                 in_process_at = excluded.in_process_at,
                 lines_json = excluded.lines_json,
                 observed_at = excluded.observed_at
             """,
-            (account_id, row["posting_number"], row["status"], row["in_process_at"], row["lines_json"], observed_at),
+            (
+                account_id, row["posting_number"], row["status"], row.get("substatus") or "",
+                row["in_process_at"], row["lines_json"], observed_at,
+            ),
         )
         self.conn.commit()
 

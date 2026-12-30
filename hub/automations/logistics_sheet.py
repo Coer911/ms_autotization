@@ -242,7 +242,7 @@ class LogisticsSheet(Automation):
         "hours_field": "",
         "phone_field": "",
         "notify_chats": [],
-        "exclude_projects": ["OZON FBS CCR", "OZON FBS RUBY"],
+        "exclude_projects": ["OZON FBS CCR", "OZON FBS RUBY", "OZON FBO CCR"],
     }
 
     def validate(self) -> None:

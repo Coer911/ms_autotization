@@ -44,12 +44,22 @@ async def _named(ms, path: str, name: str) -> list[dict]:
     return rows
 
 
-async def collect_directory(ms, accounts, checked_at: str) -> list[dict]:
+async def collect_directory(ms, accounts, checked_at: str, fbo_states: tuple[str, ...] = ()) -> list[dict]:
     rows: list[dict] = []
     meta = await ms.metadata("customerorder")
     states = meta.get("states") if isinstance(meta, dict) else None
     state_list = states if isinstance(states, list) else []
-    state_matches = {name: match_named(state_list, name) for name in ORDER_STATES}
+    state_names = list(ORDER_STATES)
+    if any(account.route.fbo_ready for account in accounts):
+        state_names.extend(fbo_states or (
+            "Ожидает сборки  озон / фбо/",
+            "Готов к отгрузке / ФБО /",
+            "Доставляется озон ФБО",
+            "ДОСТАВЛЕН / ОЗОН",
+            "ОТМЕНЕН / ФБО",
+            "ВОЗВРАТ / ФБО",
+        ))
+    state_matches = {name: match_named(state_list, name) for name in dict.fromkeys(state_names)}
     for account in accounts:
         names = {
             "organization": [account.route.organization],
@@ -90,7 +100,7 @@ def check_directories(settings, store, moment: datetime, ms=None) -> str:
         return "МойСклад не проверялся: кабинет не задан"
     checked_at = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
     if ms is not None:
-        rows = asyncio.run(collect_directory(ms, settings.accounts, checked_at))
+        rows = asyncio.run(collect_directory(ms, settings.accounts, checked_at, _fbo_state_names(settings)))
     else:
         rows = asyncio.run(_collect_with_client(settings, checked_at))
     store.save_directory(rows)
@@ -101,7 +111,18 @@ async def _collect_with_client(settings, checked_at: str) -> list[dict]:
     from hub.moysklad.client import MoySklad
 
     async with MoySklad(settings.moysklad_token, rps=settings.moysklad_rps) as ms:
-        return await collect_directory(ms, settings.accounts, checked_at)
+        return await collect_directory(ms, settings.accounts, checked_at, _fbo_state_names(settings))
+
+
+def _fbo_state_names(settings) -> tuple[str, ...]:
+    return (
+        settings.fbo_state_new,
+        settings.fbo_state_ready,
+        settings.fbo_state_delivering,
+        settings.fbo_state_delivered,
+        settings.fbo_state_cancel,
+        settings.fbo_state_return,
+    )
 
 
 def format_directory(rows: list[dict]) -> str:
