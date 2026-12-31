@@ -5,6 +5,8 @@
 !requirements.txt
 !ozon_connect/
 !ozon_connect/**
+!tilda_delivery/
+!tilda_delivery/**
 **/.env
 **/.env.*
 **/*.sqlite
