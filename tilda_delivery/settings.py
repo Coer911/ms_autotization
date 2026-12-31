@@ -17,6 +17,17 @@ class SettingsError(ValueError):
 class Settings:
     # OAuth-токен приложения «Ozon Доставка» в кабинете продавца. Api-Key не подходит.
     ozon_token: str = ""
+    # Либо приложение: владелец один раз подтверждает доступ на /oauth/start, дальше токен обновляется сам.
+    ozon_client_id: str = ""
+    ozon_client_secret: str = ""
+    ozon_token_url: str = "https://xapi.ozon.ru/oauth/token"
+    ozon_redirect_uri: str = ""
+    # Права через пробел. Запрашиваем только нужные для доставки.
+    ozon_scopes: str = ""
+    # Токен другого магазина сервер не примет.
+    ozon_seller_id: str = ""
+    # Файл на постоянном томе: refresh_token меняется при каждом обновлении.
+    ozon_token_file: str = "/data/ozon_token.json"
     ozon_base_url: str = "https://api-seller.ozon.ru"
     # Ключ подписи расчёта доставки. Без него /api/options не работает.
     signing_key: str = ""
@@ -33,8 +44,12 @@ class Settings:
     port: int = 8080
 
     @property
+    def ozon_oauth(self) -> bool:
+        return bool(self.ozon_client_id and self.ozon_client_secret)
+
+    @property
     def ozon_ready(self) -> bool:
-        return bool(self.ozon_token)
+        return bool(self.ozon_token) or self.ozon_oauth
 
     @property
     def signing_ready(self) -> bool:
@@ -76,8 +91,28 @@ def load(env: dict | None = None) -> Settings:
     signing_key = env.get("TILDA_DELIVERY_SIGNING_KEY", "")
     if signing_key and len(signing_key) < 32:
         raise SettingsError("TILDA_DELIVERY_SIGNING_KEY короче 32 символов")
+    client_id = env.get("OZON_DELIVERY_CLIENT_ID", "").strip()
+    client_secret = env.get("OZON_DELIVERY_CLIENT_SECRET", "").strip()
+    if bool(client_id) != bool(client_secret):
+        raise SettingsError("OZON_DELIVERY_CLIENT_ID и OZON_DELIVERY_CLIENT_SECRET задаются вместе")
+    token_url = env.get("OZON_DELIVERY_TOKEN_URL", "").strip() or "https://xapi.ozon.ru/oauth/token"
+    if not token_url.startswith("https://"):
+        raise SettingsError("OZON_DELIVERY_TOKEN_URL должен начинаться с https://")
+    redirect_uri = env.get("OZON_DELIVERY_REDIRECT_URI", "").strip()
+    if redirect_uri and not redirect_uri.startswith("https://"):
+        raise SettingsError("OZON_DELIVERY_REDIRECT_URI должен начинаться с https://")
+    seller_id = env.get("OZON_DELIVERY_SELLER_ID", "").strip()
+    if seller_id and not seller_id.isdigit():
+        raise SettingsError("OZON_DELIVERY_SELLER_ID должен быть числом")
     return Settings(
         ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
+        ozon_client_id=client_id,
+        ozon_client_secret=client_secret,
+        ozon_token_url=token_url,
+        ozon_redirect_uri=redirect_uri,
+        ozon_scopes=" ".join(env.get("OZON_DELIVERY_SCOPES", "").replace(",", " ").split()),
+        ozon_seller_id=seller_id,
+        ozon_token_file=env.get("OZON_DELIVERY_TOKEN_FILE", "").strip() or "/data/ozon_token.json",
         ozon_base_url=env.get("OZON_DELIVERY_BASE_URL", "https://api-seller.ozon.ru").strip().rstrip("/"),
         signing_key=signing_key,
         quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),

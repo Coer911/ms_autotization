@@ -1,6 +1,7 @@
 """HTTP для корзины Тильды.
 
 GET  /healthz, /readyz
+GET  /oauth/start, /oauth/callback                      -> вход владельца магазина в Ozon
 POST /api/map      {viewport, zoom}                     -> кластеры пунктов на области карты
 POST /api/points   {ids: [...]}                         -> адреса и часы пунктов
 POST /api/options  {point_id | courier:{lat,lon}, products:[{sku, quantity}]}
@@ -17,9 +18,11 @@ import logging
 import threading
 import time
 from collections import deque
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
+from tilda_delivery.oauth import STATE_TTL, OAuthError, SellerOAuth
 from tilda_delivery.ozon import Item, OzonDelivery, OzonError, summarize
 from tilda_delivery.settings import Settings
 from tilda_delivery.signing import BadQuote, sign, verify
@@ -78,19 +81,53 @@ class Cache:
             self._data[key] = (time.monotonic(), value)
 
 
+def build_oauth(settings: Settings) -> SellerOAuth | None:
+    if not settings.ozon_oauth:
+        return None
+    return SellerOAuth(
+        token_url=settings.ozon_token_url,
+        client_id=settings.ozon_client_id,
+        client_secret=settings.ozon_client_secret,
+        redirect_uri=settings.ozon_redirect_uri,
+        scopes=settings.ozon_scopes,
+        seller_id=settings.ozon_seller_id,
+        token_file=settings.ozon_token_file,
+    )
+
+
+def build_client(settings: Settings, oauth: SellerOAuth | None = None) -> OzonDelivery | None:
+    oauth = oauth or build_oauth(settings)
+    if oauth:
+        return OzonDelivery(oauth, settings.ozon_base_url)
+    if settings.ozon_token:
+        return OzonDelivery(settings.ozon_token, settings.ozon_base_url)
+    return None
+
+
 class App:
-    def __init__(self, settings: Settings, ozon: OzonDelivery | None = None):
+    def __init__(self, settings: Settings, ozon: OzonDelivery | None = None,
+                 oauth: SellerOAuth | None = None):
         self.settings = settings
-        self.ozon = ozon or (OzonDelivery(settings.ozon_token, settings.ozon_base_url)
-                             if settings.ozon_ready else None)
+        self.oauth = oauth or (None if ozon else build_oauth(settings))
+        self.ozon = ozon or build_client(settings, self.oauth)
         self.limiter = RateLimiter(settings.rate_per_minute)
         self.cache = Cache()
 
+    def _auth_state(self) -> str:
+        if not self.ozon:
+            return "missing"
+        if not self.oauth:
+            return "token"
+        if self.oauth.authorized:
+            return "oauth"
+        return "login_required" if self.oauth.can_start else "oauth_settings_missing"
+
     def ready(self) -> dict:
+        auth = self._auth_state()
         return {
-            "status": "ready" if self.ozon and self.settings.signing_ready else "not_configured",
+            "status": "ready" if auth in ("token", "oauth") and self.settings.signing_ready else "not_configured",
             "service": "tilda-delivery",
-            "ozon_token": "set" if self.ozon else "missing",
+            "ozon_auth": auth,
             "signing_key": "set" if self.settings.signing_ready else "missing",
             "schema": self.settings.delivery_schema,
             "orders": "off",
@@ -221,6 +258,14 @@ class App:
 ROUTES = {"/api/map": "map", "/api/points": "points", "/api/options": "options", "/api/verify": "verify"}
 
 
+COOKIE = "ozon_oauth_state"
+
+
+def _cookie(value: str, max_age: int) -> str:
+    # Lax: cookie должна прийти при возврате с сайта Ozon.
+    return f"{COOKIE}={value}; Max-Age={max_age}; Path=/oauth; Secure; HttpOnly; SameSite=Lax"
+
+
 def _handler(app: App):
     class Handler(BaseHTTPRequestHandler):
         server_version = "tilda-delivery"
@@ -259,12 +304,59 @@ def _handler(app: App):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _page(self, status: int, text: str, cookie: str = "") -> None:
+            raw = text.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _ip(self) -> str:
+            return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+
+        def _oauth_start(self) -> None:
+            try:
+                url, state = app.oauth.start()
+            except OAuthError as exc:
+                return self._page(503, str(exc))
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.send_header("Set-Cookie", _cookie(state, STATE_TTL))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _oauth_callback(self) -> None:
+            query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            try:
+                jar = SimpleCookie(self.headers.get("Cookie") or "")
+            except CookieError:
+                jar = SimpleCookie()
+            saved = jar[COOKIE].value if COOKIE in jar else ""
+            try:
+                app.oauth.finish(query.get("code", ""), query.get("state", ""), saved)
+            except OAuthError as exc:
+                log.warning("oauth: %s", exc)
+                return self._page(400, f"Не получилось: {exc}", _cookie("", 0))
+            log.info("oauth: доступ магазина получен")
+            self._page(200, "Готово: Ozon Доставка подключена. Вкладку можно закрыть.", _cookie("", 0))
+
         def do_GET(self):
             path = urlparse(self.path).path
             if path == "/healthz":
                 self._send(200, {"status": "ok"})
             elif path == "/readyz":
                 self._send(200, app.ready())
+            elif path in ("/oauth/start", "/oauth/callback") and app.oauth:
+                if not app.limiter.allow(self._ip()):
+                    return self._page(429, "Слишком много запросов")
+                self._oauth_start() if path == "/oauth/start" else self._oauth_callback()
             else:
                 self._send(404, {"error": "not found"})
 
@@ -273,8 +365,7 @@ def _handler(app: App):
             name = ROUTES.get(path)
             if not name:
                 return self._send(404, {"error": "not found"})
-            ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
-            if not app.limiter.allow(ip):
+            if not app.limiter.allow(self._ip()):
                 return self._send(429, {"error": "Слишком много запросов"})
             try:
                 length = int(self.headers.get("Content-Length") or 0)

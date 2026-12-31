@@ -12,7 +12,8 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY tilda_delivery/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt \
-    && useradd --uid 10002 --no-create-home --shell /usr/sbin/nologin delivery
+    && useradd --uid 10002 --no-create-home --shell /usr/sbin/nologin delivery \
+    && install -d -o delivery -g delivery -m 700 /data
 
 COPY tilda_delivery/*.py /app/tilda_delivery/
 

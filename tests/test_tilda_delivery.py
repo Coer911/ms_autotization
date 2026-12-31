@@ -209,3 +209,190 @@ def test_http_cors_and_errors(app):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def _jwt(sub, n=1):
+    import base64
+    body = base64.urlsafe_b64encode(json.dumps({"sub": sub, "n": n}).encode()).rstrip(b"=").decode()
+    return f"h.{body}.s"
+
+
+class FakeOAuth:
+    """Как Ozon: expires_in абсолютным временем, refresh_token каждый раз новый."""
+
+    def __init__(self, clock, sub="60328"):
+        self.calls, self.clock, self.sub, self.fail = [], clock, sub, 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        from urllib.parse import parse_qs
+        assert request.headers["accept"] == "application/json"
+        self.calls.append({k: v[0] for k, v in parse_qs(request.content.decode()).items()})
+        if self.fail:
+            return httpx.Response(self.fail)
+        n = len(self.calls)
+        return httpx.Response(200, json={"access_token": _jwt(self.sub, n), "refresh_token": f"r{n}",
+                                         "expires_in": str(int(self.clock() + 3600))})
+
+
+@pytest.fixture
+def seller(tmp_path):
+    from types import SimpleNamespace
+
+    from tilda_delivery.oauth import SellerOAuth
+    now = [1_798_715_085.0]
+    fake = FakeOAuth(lambda: now[0])
+
+    def make():
+        return SellerOAuth(token_url="https://xapi.test/oauth/token", client_id="cid", client_secret="sec",
+                           redirect_uri="https://srv.test/oauth/callback", scopes="scope.a", seller_id="60328",
+                           token_file=str(tmp_path / "t.json"),
+                           transport=httpx.MockTransport(fake), clock=lambda: now[0])
+    return SimpleNamespace(now=now, fake=fake, make=make, file=tmp_path / "t.json")
+
+
+def _login(auth):
+    _, state = auth.start()
+    auth.finish("code1", state, state)
+
+
+def test_oauth_login_refresh_and_restart(seller):
+    auth = seller.make()
+    with pytest.raises(OzonError):
+        auth()
+    _login(auth)
+    assert seller.fake.calls[0] == {
+        "grant_type": "authorization_code", "code": "code1", "client_id": "cid", "client_secret": "sec",
+        "redirect_uri": "https://srv.test/oauth/callback"}
+    assert auth() == _jwt("60328", 1) and len(seller.fake.calls) == 1
+    assert seller.file.stat().st_mode & 0o777 == 0o600
+    seller.now[0] += 3600 - 60 + 1  # срок минус запас: expires_in понят как дата, не как секунды
+    assert auth() == _jwt("60328", 2)
+    assert seller.fake.calls[1]["refresh_token"] == "r1"
+    again = seller.make()  # перезапуск контейнера: берём последнюю пару с диска
+    assert again.authorized and again() == _jwt("60328", 2)
+    seller.now[0] += 3600
+    again()
+    assert seller.fake.calls[2]["refresh_token"] == "r2"
+
+
+def test_oauth_refresh_failure_keeps_refresh_token(seller):
+    auth = seller.make()
+    _login(auth)
+    seller.now[0] += 3600
+    seller.fake.fail = 502
+    with pytest.raises(OzonError):
+        auth()
+    seller.fake.fail = 0
+    auth()
+    assert seller.fake.calls[-1]["refresh_token"] == "r1"
+
+
+def test_oauth_state_is_single_use_bound_and_expires(seller):
+    from tilda_delivery.oauth import OAuthError
+    auth = seller.make()
+    _, state = auth.start()
+    with pytest.raises(OAuthError):
+        auth.finish("c", state, "другой браузер")
+    with pytest.raises(OAuthError):
+        auth.finish("c", state, state)  # уже использован
+    with pytest.raises(OAuthError):
+        auth.finish("c", "", "")
+    _, state = auth.start()
+    seller.now[0] += 15 * 60 + 1
+    with pytest.raises(OAuthError):
+        auth.finish("c", state, state)
+    assert seller.fake.calls == []
+
+
+def test_oauth_rejects_other_shop(seller):
+    from tilda_delivery.oauth import OAuthError
+    seller.fake.sub = "999"
+    auth = seller.make()
+    with pytest.raises(OAuthError):
+        _login(auth)
+    assert not auth.authorized and not seller.file.exists()
+
+
+def test_oauth_401_retries_once_with_new_token(seller):
+    auth = seller.make()
+    _login(auth)
+    seen = []
+
+    def api(request):
+        seen.append(request.headers["authorization"])
+        return httpx.Response(401) if len(seen) == 1 else httpx.Response(200, json={"clusters": []})
+
+    oz = OzonDelivery(auth, "https://ozon.test", transport=httpx.MockTransport(api))
+    assert oz.clusters(VIEW["viewport"], 10) == []
+    assert seen == [f"Bearer {_jwt('60328', 1)}", f"Bearer {_jwt('60328', 2)}"]
+
+
+def test_oauth_unwritable_disk_fails_login(seller):
+    from tilda_delivery.oauth import OAuthError
+    auth = seller.make()
+    auth._file = seller.file.parent / "нет" / "t.json"
+    with pytest.raises(OAuthError):
+        _login(auth)
+    assert not auth.authorized
+
+
+def test_oauth_refresh_survives_disk_error(seller):
+    auth = seller.make()
+    _login(auth)
+    auth._file = seller.file.parent / "нет" / "t.json"
+    for n in (2, 3):
+        seller.now[0] += 3600
+        assert auth() == _jwt("60328", n)
+    assert seller.fake.calls[2]["refresh_token"] == "r2"
+
+
+def test_oauth_saved_token_of_other_shop_ignored(seller):
+    auth = seller.make()
+    _login(auth)
+    data = json.loads(seller.file.read_text())
+    seller.file.write_text(json.dumps({**data, "access_token": _jwt("999")}))
+    assert not seller.make().authorized
+
+
+def test_oauth_two_processes_share_rotated_token(seller):
+    server = seller.make()
+    _login(server)
+    probe = seller.make()
+    seller.now[0] += 3600
+    probe()
+    assert server() == _jwt("60328", 2) and len(seller.fake.calls) == 2
+
+
+def test_oauth_http_flow(seller):
+    from urllib.parse import parse_qs, urlparse
+    app = App(Settings(signing_key=KEY, ozon_client_id="cid", ozon_client_secret="sec"), oauth=seller.make())
+    assert app.ready()["ozon_auth"] == "login_required" and app.ready()["status"] == "not_configured"
+    httpd = make_server(app, "127.0.0.1", 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{httpd.server_port}", trust_env=False) as c:
+            r = c.get("/oauth/start")
+            target = urlparse(r.headers["location"])
+            q = {k: v[0] for k, v in parse_qs(target.query).items()}
+            assert r.status_code == 302 and target.hostname == "seller.ozon.ru"
+            assert q["access_type"] == "offline" and q["scope"] == "scope.a" and q["client_id"] == "cid"
+            assert "HttpOnly" in r.headers["set-cookie"] and "Secure" in r.headers["set-cookie"]
+            back = {"code": "c", "state": q["state"]}
+            r = c.get("/oauth/callback", params=back, headers={"Cookie": f"ozon_oauth_state={q['state']}"})
+            assert r.status_code == 200 and "sec" not in r.text
+            assert c.get("/readyz").json()["status"] == "ready"
+            assert c.get("/oauth/callback", params=back).status_code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oauth_settings():
+    ok = {"OZON_DELIVERY_CLIENT_ID": "a", "OZON_DELIVERY_CLIENT_SECRET": "b"}
+    s = load({**ok, "OZON_DELIVERY_SCOPES": "x, y"})
+    assert s.ozon_oauth and s.ozon_scopes == "x y" and s.ozon_token_url == "https://xapi.ozon.ru/oauth/token"
+    assert App(s).ready()["ozon_auth"] == "oauth_settings_missing"
+    for env in ({"OZON_DELIVERY_CLIENT_ID": "a"}, {**ok, "OZON_DELIVERY_TOKEN_URL": "http://x"},
+                {**ok, "OZON_DELIVERY_REDIRECT_URI": "http://x"}, {**ok, "OZON_DELIVERY_SELLER_ID": "abc"}):
+        with pytest.raises(SettingsError):
+            load(env)
