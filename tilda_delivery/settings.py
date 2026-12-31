@@ -37,6 +37,17 @@ class Settings:
     delivery_schema: str = "MIX"
     # Цена для покупателя в рублях. None: сумма из расчёта Ozon.
     fixed_price: int | None = None
+    # СДЭК: Account и Secure password из личного кабинета, раздел «Интеграция».
+    cdek_account: str = ""
+    cdek_password: str = ""
+    cdek_base_url: str = "https://api.cdek.ru"
+    # Код города отправления в справочнике СДЭК.
+    cdek_from: int = 0
+    cdek_tariff_pickup: int = 136  # Посылка склад-склад
+    cdek_tariff_postamat: int = 368  # Посылка склад-постамат
+    cdek_tariff_courier: int = 137  # Посылка склад-дверь
+    # Вес штуки в граммах, если в карточке Тильды он не заполнен.
+    default_grams: int = 500
     origins: tuple[str, ...] = DEFAULT_ORIGINS
     # Артикул товара в Тильде -> offer_id в Ozon. Кого нет в карте, тот идёт как есть.
     sku_map: dict[str, str] = field(default_factory=dict)
@@ -52,6 +63,10 @@ class Settings:
     @property
     def ozon_ready(self) -> bool:
         return bool(self.ozon_token) or self.ozon_oauth
+
+    @property
+    def cdek_ready(self) -> bool:
+        return bool(self.cdek_account and self.cdek_password and self.cdek_from)
 
     @property
     def signing_ready(self) -> bool:
@@ -106,6 +121,13 @@ def load(env: dict | None = None) -> Settings:
     seller_id = env.get("OZON_DELIVERY_SELLER_ID", "").strip()
     if seller_id and not seller_id.isdigit():
         raise SettingsError("OZON_DELIVERY_SELLER_ID должен быть числом")
+    cdek_account = env.get("CDEK_ACCOUNT", "").strip()
+    cdek_password = env.get("CDEK_PASSWORD", "").strip()
+    if bool(cdek_account) != bool(cdek_password):
+        raise SettingsError("CDEK_ACCOUNT и CDEK_PASSWORD задаются вместе")
+    cdek_base_url = env.get("CDEK_BASE_URL", "").strip().rstrip("/") or "https://api.cdek.ru"
+    if not cdek_base_url.startswith("https://"):
+        raise SettingsError("CDEK_BASE_URL должен начинаться с https://")
     return Settings(
         ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
         ozon_client_id=client_id,
@@ -119,6 +141,14 @@ def load(env: dict | None = None) -> Settings:
         signing_key=signing_key,
         quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),
         delivery_schema=schema,
+        cdek_account=cdek_account,
+        cdek_password=cdek_password,
+        cdek_base_url=cdek_base_url,
+        cdek_from=_int(env, "CDEK_FROM_CITY", 0, 0, 10_000_000),
+        cdek_tariff_pickup=_int(env, "CDEK_TARIFF_PICKUP", 136, 1, 100_000),
+        cdek_tariff_postamat=_int(env, "CDEK_TARIFF_POSTAMAT", 368, 1, 100_000),
+        cdek_tariff_courier=_int(env, "CDEK_TARIFF_COURIER", 137, 1, 100_000),
+        default_grams=_int(env, "TILDA_DELIVERY_DEFAULT_GRAMS", 500, 1, 30_000),
         fixed_price=(_int(env, "TILDA_DELIVERY_FIXED_PRICE", 0, 0, 100_000)
                      if env.get("TILDA_DELIVERY_FIXED_PRICE", "").strip() else None),
         origins=origins,

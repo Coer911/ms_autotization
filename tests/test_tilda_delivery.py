@@ -413,3 +413,83 @@ def test_oauth_settings():
                 {**ok, "OZON_DELIVERY_REDIRECT_URI": "http://x"}, {**ok, "OZON_DELIVERY_SELLER_ID": "abc"}):
         with pytest.raises(SettingsError):
             load(env)
+
+
+class FakeCdek:
+    def __init__(self):
+        self.calls, self.tokens, self.expire_once = [], 0, False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v2/oauth/token":
+            self.tokens += 1
+            return httpx.Response(200, json={"access_token": f"c{self.tokens}", "expires_in": 3599})
+        self.calls.append((path, dict(request.url.params), request.content))
+        if self.expire_once:
+            self.expire_once = False
+            return httpx.Response(401)
+        if path == "/v2/location/suggest/cities":
+            return httpx.Response(200, json=[{"code": 137, "full_name": "Санкт-Петербург, Россия"}])
+        if path == "/v2/deliverypoints":
+            page = int(request.url.params["page"])
+            loc = {"city": "СПб", "address": "Невский, 1", "latitude": 59.9, "longitude": 30.3}
+            row = {"code": f"SPB{page}", "type": "PVZ", "status": "ACTIVE", "work_time": "Пн-Вс 10-20",
+                   "weight_max": 5.0, "location": loc}
+            extra = [{**row, "code": "OFF", "status": "INACTIVE"}] if page else []
+            return httpx.Response(200, json=[row, *extra], headers={"X-Total-Pages": "2"})
+        if path == "/v2/calculator/tarifflist":
+            return httpx.Response(200, json={"tariff_codes": [
+                {"tariff_code": 136, "delivery_sum": 244.1, "period_min": 2, "period_max": 4}]})
+        return httpx.Response(404)
+
+
+@pytest.fixture
+def cdek():
+    from tilda_delivery.cdek import Cdek
+    fake = FakeCdek()
+    client = Cdek("acc", "pwd", "https://cdek.test", transport=httpx.MockTransport(fake))
+    return App(Settings(signing_key=KEY, cdek_from=137, default_grams=500), cdek=client), fake
+
+
+def test_cdek_cities_and_points_paged_and_cached(cdek):
+    app, fake = cdek
+    assert app.cities({"query": "Санкт"}) == {"cities": [{"code": 137, "name": "Санкт-Петербург"}]}
+    for _ in range(2):
+        assert [p["id"] for p in app.cdek_points({"city_code": 137})["points"]] == ["SPB0", "SPB1"]
+    assert len(fake.calls) == 3 and fake.tokens == 1
+
+
+def test_cdek_options_price_weight_and_quote(cdek):
+    app, fake = cdek
+    body = {"city_code": 137, "type": "pickup", "point_id": "SPB0",
+            "products": [{"sku": "A", "quantity": 2, "grams": 250}, {"sku": "B", "quantity": 1}]}
+    r = app.cdek_options(body)
+    assert r["available"] and r["price"] == 245 and (r["days_min"], r["days_max"]) == (2, 4)
+    assert json.loads(fake.calls[-1][2])["packages"][0]["weight"] == 1000
+    ok = app.verify({"quote": r["quote"], "price": 245})
+    assert ok["ok"] and ok["service"] == "cdek" and ok["point_id"] == "SPB0"
+    assert not app.verify({"quote": r["quote"], "price": 1})["ok"]
+
+
+def test_cdek_options_unavailable(cdek):
+    app, _ = cdek
+    base = {"city_code": 137, "products": [{"sku": "A", "quantity": 1, "grams": 250}]}
+    assert app.cdek_options({**base, "type": "pickup", "point_id": "нет"})["reason"] == "POINT_NOT_FOUND"
+    assert app.cdek_options({**base, "type": "courier"})["reason"] == "NO_TARIFF"
+    heavy = [{"sku": "A", "quantity": 6, "grams": 1000}]
+    assert app.cdek_options({"city_code": 137, "type": "pickup", "point_id": "SPB0",
+                             "products": heavy})["reason"] == "TOO_HEAVY"
+
+
+def test_cdek_refreshes_rejected_token(cdek):
+    app, fake = cdek
+    fake.expire_once = True
+    assert app.cities({"query": "Санкт"})["cities"] and fake.tokens == 2
+
+
+def test_cdek_settings():
+    s = load({"CDEK_ACCOUNT": "a", "CDEK_PASSWORD": "b", "CDEK_FROM_CITY": "137"})
+    assert s.cdek_ready and s.cdek_base_url == "https://api.cdek.ru" and App(s).ready()["cdek"] == "set"
+    assert App(Settings(signing_key=KEY)).ready()["cdek"] == "missing"
+    with pytest.raises(SettingsError):
+        load({"CDEK_ACCOUNT": "a"})
