@@ -12,8 +12,8 @@ import json
 import logging
 import sys
 
-from tilda_delivery.ozon import Item, OzonDelivery, OzonError, summarize
-from tilda_delivery.server import App, make_server
+from tilda_delivery.ozon import Item, OzonError, summarize
+from tilda_delivery.server import App, build_client, make_server
 from tilda_delivery.settings import SettingsError, load
 
 
@@ -29,9 +29,9 @@ def _shape(value, depth=0):
 
 def probe(settings, offer_id: str) -> int:
     if not settings.ozon_ready:
-        print("OZON_DELIVERY_TOKEN не задан", file=sys.stderr)
+        print("Нет OZON_DELIVERY_CLIENT_ID/SECRET или OZON_DELIVERY_TOKEN", file=sys.stderr)
         return 2
-    oz = OzonDelivery(settings.ozon_token, settings.ozon_base_url)
+    oz = build_client(settings)
     spb = {"left_bottom": {"lat": 59.90, "long": 30.25}, "right_top": {"lat": 59.97, "long": 30.40}}
     try:
         clusters = oz.clusters(spb, 13)

@@ -20,7 +20,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from tilda_delivery.ozon import Item, OzonDelivery, OzonError, summarize
+from tilda_delivery.ozon import ClientCredentials, Item, OzonDelivery, OzonError, summarize
 from tilda_delivery.settings import Settings
 from tilda_delivery.signing import BadQuote, sign, verify
 
@@ -78,11 +78,19 @@ class Cache:
             self._data[key] = (time.monotonic(), value)
 
 
+def build_client(settings: Settings) -> OzonDelivery | None:
+    if settings.ozon_oauth:
+        auth = ClientCredentials(settings.ozon_token_url, settings.ozon_client_id, settings.ozon_client_secret)
+        return OzonDelivery(auth, settings.ozon_base_url)
+    if settings.ozon_token:
+        return OzonDelivery(settings.ozon_token, settings.ozon_base_url)
+    return None
+
+
 class App:
     def __init__(self, settings: Settings, ozon: OzonDelivery | None = None):
         self.settings = settings
-        self.ozon = ozon or (OzonDelivery(settings.ozon_token, settings.ozon_base_url)
-                             if settings.ozon_ready else None)
+        self.ozon = ozon or build_client(settings)
         self.limiter = RateLimiter(settings.rate_per_minute)
         self.cache = Cache()
 
@@ -90,7 +98,7 @@ class App:
         return {
             "status": "ready" if self.ozon and self.settings.signing_ready else "not_configured",
             "service": "tilda-delivery",
-            "ozon_token": "set" if self.ozon else "missing",
+            "ozon_auth": ("oauth" if self.settings.ozon_oauth else "token") if self.ozon else "missing",
             "signing_key": "set" if self.settings.signing_ready else "missing",
             "schema": self.settings.delivery_schema,
             "orders": "off",

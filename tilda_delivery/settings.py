@@ -17,6 +17,10 @@ class SettingsError(ValueError):
 class Settings:
     # OAuth-токен приложения «Ozon Доставка» в кабинете продавца. Api-Key не подходит.
     ozon_token: str = ""
+    # Либо client_credentials: сервер сам берёт и обновляет токен.
+    ozon_client_id: str = ""
+    ozon_client_secret: str = ""
+    ozon_token_url: str = "https://xapi.ozon.ru/oauth/token"
     ozon_base_url: str = "https://api-seller.ozon.ru"
     # Ключ подписи расчёта доставки. Без него /api/options не работает.
     signing_key: str = ""
@@ -33,8 +37,12 @@ class Settings:
     port: int = 8080
 
     @property
+    def ozon_oauth(self) -> bool:
+        return bool(self.ozon_client_id and self.ozon_client_secret)
+
+    @property
     def ozon_ready(self) -> bool:
-        return bool(self.ozon_token)
+        return bool(self.ozon_token) or self.ozon_oauth
 
     @property
     def signing_ready(self) -> bool:
@@ -76,8 +84,18 @@ def load(env: dict | None = None) -> Settings:
     signing_key = env.get("TILDA_DELIVERY_SIGNING_KEY", "")
     if signing_key and len(signing_key) < 32:
         raise SettingsError("TILDA_DELIVERY_SIGNING_KEY короче 32 символов")
+    client_id = env.get("OZON_DELIVERY_CLIENT_ID", "").strip()
+    client_secret = env.get("OZON_DELIVERY_CLIENT_SECRET", "").strip()
+    if bool(client_id) != bool(client_secret):
+        raise SettingsError("OZON_DELIVERY_CLIENT_ID и OZON_DELIVERY_CLIENT_SECRET задаются вместе")
+    token_url = env.get("OZON_DELIVERY_TOKEN_URL", "").strip() or "https://xapi.ozon.ru/oauth/token"
+    if not token_url.startswith("https://"):
+        raise SettingsError("OZON_DELIVERY_TOKEN_URL должен начинаться с https://")
     return Settings(
         ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
+        ozon_client_id=client_id,
+        ozon_client_secret=client_secret,
+        ozon_token_url=token_url,
         ozon_base_url=env.get("OZON_DELIVERY_BASE_URL", "https://api-seller.ozon.ru").strip().rstrip("/"),
         signing_key=signing_key,
         quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),

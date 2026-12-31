@@ -209,3 +209,61 @@ def test_http_cors_and_errors(app):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+class FakeOAuth:
+    def __init__(self, expires_in=3600):
+        self.calls = []
+        self.n = 0
+        self.expires_in = expires_in
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        from urllib.parse import parse_qs
+        self.calls.append({k: v[0] for k, v in parse_qs(request.content.decode()).items()})
+        self.n += 1
+        return httpx.Response(200, json={"access_token": f"t{self.n}", "expires_in": self.expires_in})
+
+
+def test_client_credentials_caches_and_refreshes():
+    from tilda_delivery.ozon import ClientCredentials
+    now = [0.0]
+    fake = FakeOAuth(expires_in=600)
+    auth = ClientCredentials("https://xapi.test/oauth/token", "cid", "sec",
+                             transport=httpx.MockTransport(fake), clock=lambda: now[0])
+    assert auth() == "t1" and auth() == "t1"
+    assert fake.calls[0] == {"grant_type": "client_credentials", "client_id": "cid", "client_secret": "sec"}
+    now[0] = 600 - 60 + 1  # срок минус запас
+    assert auth() == "t2"
+
+
+def test_oauth_bearer_used_and_401_retries_once():
+    from tilda_delivery.ozon import ClientCredentials
+    oauth = FakeOAuth()
+    auth = ClientCredentials("https://xapi.test/oauth/token", "cid", "sec", transport=httpx.MockTransport(oauth))
+    seen = []
+
+    def api(request):
+        seen.append(request.headers["authorization"])
+        return httpx.Response(401) if len(seen) == 1 else httpx.Response(200, json={"clusters": []})
+
+    oz = OzonDelivery(auth, "https://ozon.test", transport=httpx.MockTransport(api))
+    assert oz.clusters(VIEW["viewport"], 10) == []
+    assert seen == ["Bearer t1", "Bearer t2"]
+
+
+def test_oauth_bad_response_is_typed():
+    from tilda_delivery.ozon import ClientCredentials
+    auth = ClientCredentials("https://xapi.test/oauth/token", "c", "s",
+                             transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"x": 1})))
+    with pytest.raises(OzonError):
+        auth()
+
+
+def test_oauth_settings():
+    s = load({"OZON_DELIVERY_CLIENT_ID": "a", "OZON_DELIVERY_CLIENT_SECRET": "b"})
+    assert s.ozon_oauth and s.ozon_ready and s.ozon_token_url == "https://xapi.ozon.ru/oauth/token"
+    for env in ({"OZON_DELIVERY_CLIENT_ID": "a"},
+                {"OZON_DELIVERY_CLIENT_ID": "a", "OZON_DELIVERY_CLIENT_SECRET": "b",
+                 "OZON_DELIVERY_TOKEN_URL": "http://x"}):
+        with pytest.raises(SettingsError):
+            load(env)
