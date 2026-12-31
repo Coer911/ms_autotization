@@ -8,14 +8,15 @@ POST /v1/delivery/map, /v1/delivery/point/info, /v2/delivery/checkout.
 
 from __future__ import annotations
 
+import logging
 import math
-import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 import httpx
+
+log = logging.getLogger("tilda_delivery")
 
 
 class OzonError(RuntimeError):
@@ -30,63 +31,12 @@ class Item:
     quantity: int
 
 
-class ClientCredentials:
-    """OAuth2 client_credentials: POST token_url, кэш токена до истечения минус запас.
-
-    Формат по стандарту OAuth2 (RFC 6749, 4.4): форма grant_type/client_id/client_secret,
-    в ответе access_token и expires_in. Живым кабинетом не проверено.
-    """
-
-    MARGIN = 60
-
-    def __init__(self, token_url: str, client_id: str, client_secret: str,
-                 transport: httpx.BaseTransport | None = None, clock=time.monotonic):
-        self._url, self._id, self._secret = token_url, client_id, client_secret
-        self._http = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0), transport=transport)
-        self._clock = clock
-        self._token = ""
-        self._expires = 0.0
-        self._lock = threading.Lock()
-
-    def close(self) -> None:
-        self._http.close()
-
-    def invalidate(self) -> None:
-        with self._lock:
-            self._token, self._expires = "", 0.0
-
-    def __call__(self) -> str:
-        with self._lock:
-            if self._token and self._clock() < self._expires:
-                return self._token
-            try:
-                resp = self._http.post(self._url, data={
-                    "grant_type": "client_credentials",
-                    "client_id": self._id,
-                    "client_secret": self._secret,
-                })
-            except httpx.HTTPError as exc:
-                raise OzonError(f"Ozon OAuth не ответил: {type(exc).__name__}", 503) from exc
-            if resp.status_code >= 400:
-                raise OzonError(f"Ozon OAuth вернул {resp.status_code}", 503)
-            try:
-                data = resp.json()
-                token = str(data["access_token"])
-                ttl = int(data.get("expires_in") or 1800)
-            except (ValueError, KeyError, TypeError) as exc:
-                raise OzonError("Ozon OAuth вернул ответ без access_token", 503) from exc
-            if not token:
-                raise OzonError("Ozon OAuth вернул пустой токен", 503)
-            self._token = token
-            self._expires = self._clock() + max(ttl - self.MARGIN, 30)
-            return token
-
-
 class OzonDelivery:
-    def __init__(self, token: str | ClientCredentials, base_url: str,
+    def __init__(self, token, base_url: str,
                  transport: httpx.BaseTransport | None = None):
-        self._auth = token if isinstance(token, ClientCredentials) else None
+        # token: готовая строка или SellerOAuth, который сам обновляет токен.
         self._static = token if isinstance(token, str) else ""
+        self._auth = None if isinstance(token, str) else token
         self._http = httpx.Client(
             base_url=base_url,
             timeout=httpx.Timeout(10.0, connect=5.0),
@@ -103,16 +53,19 @@ class OzonDelivery:
         return self._auth() if self._auth else self._static
 
     def _post(self, path: str, body: dict, retry: bool = True) -> dict:
+        bearer = self._bearer()
         try:
-            resp = self._http.post(path, json=body, headers={"Authorization": f"Bearer {self._bearer()}"})
+            resp = self._http.post(path, json=body, headers={"Authorization": f"Bearer {bearer}"})
         except httpx.HTTPError as exc:
             raise OzonError(f"Ozon не ответил: {type(exc).__name__}") from exc
         if resp.status_code == 429:
             raise OzonError("Ozon: превышен лимит запросов", 503)
         if resp.status_code == 401 and self._auth and retry:
             # Токен могли отозвать раньше срока: берём новый один раз.
-            self._auth.invalidate()
+            self._auth.invalidate(bearer)
             return self._post(path, body, retry=False)
+        if resp.status_code >= 400:
+            log.warning("ozon %s: %s %s", path, resp.status_code, _message(resp))
         if resp.status_code in (401, 403):
             raise OzonError("Ozon отклонил токен", 503)
         if resp.status_code >= 400:
@@ -222,6 +175,14 @@ def summarize(checkout: dict) -> dict:
         "date_to": date_to.date().isoformat() if date_to else None,
         "methods": methods,
     }
+
+
+def _message(resp: httpx.Response) -> str:
+    """Поле message из ошибки Ozon для лога. Тело целиком не пишем."""
+    try:
+        return str(resp.json().get("message") or "")[:200]
+    except (ValueError, AttributeError):
+        return ""
 
 
 def _dt(raw) -> datetime | None:
