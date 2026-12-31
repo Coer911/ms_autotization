@@ -519,6 +519,7 @@ def test_free_delivery_threshold_and_far_regions(cdek, fake):
         quote = price(137, 3000)["quote"]
         assert app.verify({"quote": quote, "price": 0, "amount": 3000})["ok"]
         assert not app.verify({"quote": quote, "price": 0, "amount": 500})["ok"]
+        assert not app.verify({"quote": quote, "price": 0})["ok"]  # сумму не передали
 
 
 def test_cdek_global_limit(cdek):

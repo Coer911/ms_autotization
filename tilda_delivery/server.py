@@ -11,7 +11,7 @@ POST /api/city     {code}                               -> название и �
 POST /api/cdek/points  {city_code}                      -> пункты и постаматы СДЭК в городе
 POST /api/cdek/options {city_code, type: pickup|postamat|courier, point_id?, products:[{sku, quantity}], amount}
                                                         -> цена, срок и подписанный расчёт
-POST /api/verify   {quote, price}                       -> проверка подписи и цены перед заказом
+POST /api/verify   {quote, price, amount, products?}                       -> проверка подписи и цены перед заказом
 
 Заказы в Ozon и СДЭК не создаются. Ключи наружу не отдаются.
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -270,7 +271,7 @@ class App:
 
     @staticmethod
     def _city_code(raw) -> int:
-        if isinstance(raw, bool) or not str(raw).isdigit() or not 0 < int(raw) < 10_000_000:
+        if isinstance(raw, bool) or not re.fullmatch(r"[0-9]{1,7}", str(raw)) or int(raw) == 0:
             raise ApiError(400, "Нужен код города")
         return int(raw)
 
@@ -386,8 +387,8 @@ class App:
             return {"ok": False, "reason": "нет цены доставки"}
         if price != data["price"]:
             return {"ok": False, "reason": "цена не совпадает с расчётом"}
-        if data.get("free") and "amount" in body and self._amount(body) < self.settings.free_from:
-            return {"ok": False, "reason": "сумма заказа меньше порога бесплатной доставки"}
+        if data.get("free") and self._amount(body) < self.settings.free_from:
+            return {"ok": False, "reason": "сумма заказа не указана или меньше порога бесплатной доставки"}
         products = body.get("products")
         if products is not None:
             items = [[i.offer_id, i.quantity] for i in self._items(products)]
