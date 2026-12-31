@@ -4,24 +4,32 @@ GET  /healthz, /readyz
 GET  /oauth/start, /oauth/callback                      -> вход владельца магазина в Ozon
 POST /api/map      {viewport, zoom}                     -> кластеры пунктов на области карты
 POST /api/points   {ids: [...]}                         -> адреса и часы пунктов
-POST /api/options  {point_id | courier:{lat,lon}, products:[{sku, quantity}]}
+POST /api/options  {point_id | courier:{lat,lon}, products:[{sku, quantity}], city_code?, amount?}
+                                                        -> цена, срок и подписанный расчёт
+POST /api/cities   {query}                              -> подсказки городов (справочник СДЭК)
+POST /api/city     {code}                               -> название и координаты города
+POST /api/cdek/points  {city_code}                      -> пункты и постаматы СДЭК в городе
+POST /api/cdek/options {city_code, type: pickup|postamat|courier, point_id?, products:[{sku, quantity}], amount}
                                                         -> цена, срок и подписанный расчёт
 POST /api/verify   {quote, price}                       -> проверка подписи и цены перед заказом
 
-Заказы в Ozon не создаются. Ключ Ozon наружу не отдаётся.
+Заказы в Ozon и СДЭК не создаются. Ключи наружу не отдаются.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from collections import deque
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from tilda_delivery.cdek import Cdek, CdekError
 from tilda_delivery.oauth import STATE_TTL, OAuthError, SellerOAuth
 from tilda_delivery.ozon import Item, OzonDelivery, OzonError, UnknownProduct, summarize
 from tilda_delivery.settings import Settings
@@ -33,6 +41,10 @@ MAX_BODY = 32 * 1024
 MAX_IDS = 50
 MAX_PRODUCTS = 100
 CACHE_TTL = 600
+POINTS_TTL = 6 * 60 * 60
+MAX_GRAMS = 30_000
+CDEK_PER_MINUTE = 120  # общий потолок запросов к СДЭК мимо кэша
+WEIGHTS = json.loads((Path(__file__).parent / "weights.json").read_text(encoding="utf-8"))
 
 
 class ApiError(Exception):
@@ -106,12 +118,16 @@ def build_client(settings: Settings, oauth: SellerOAuth | None = None) -> OzonDe
 
 class App:
     def __init__(self, settings: Settings, ozon: OzonDelivery | None = None,
-                 oauth: SellerOAuth | None = None):
+                 oauth: SellerOAuth | None = None, cdek: Cdek | None = None):
         self.settings = settings
         self.oauth = oauth or (None if ozon else build_oauth(settings))
         self.ozon = ozon or build_client(settings, self.oauth)
         self.limiter = RateLimiter(settings.rate_per_minute)
         self.cache = Cache()
+        self.cdek = cdek or (Cdek(settings.cdek_account, settings.cdek_password, settings.cdek_base_url)
+                             if settings.cdek_ready else None)
+        self.cdek_limiter = RateLimiter(CDEK_PER_MINUTE)
+        self.places = Cache(ttl=POINTS_TTL, size=300)
 
     def _auth_state(self) -> str:
         if not self.ozon:
@@ -128,6 +144,7 @@ class App:
             "status": "ready" if auth in ("token", "oauth") and self.settings.signing_ready else "not_configured",
             "service": "tilda-delivery",
             "ozon_auth": auth,
+            "cdek": "set" if self.cdek else "missing",
             "signing_key": "set" if self.settings.signing_ready else "missing",
             "schema": self.settings.delivery_schema,
             "orders": "off",
@@ -229,8 +246,13 @@ class App:
         if self.settings.fixed_price is not None:
             log.info("расчёт Ozon %s, покупателю %s", result["price"], self.settings.fixed_price)
             result["price"], result["currency"] = self.settings.fixed_price, "RUB"
+        city_code = self._city_code(body["city_code"]) if body.get("city_code") is not None else None
+        result["free"] = self._free(self._amount(body), city_code)
+        if result["free"]:
+            result["price"] = 0
         payload = {
             **target,
+            "service": "ozon", "free": result["free"], "city_code": city_code,
             "items": [[i.offer_id, i.quantity] for i in items],
             "price": result["price"],
             "methods": result["methods"],
@@ -238,6 +260,118 @@ class App:
         result["quote"] = sign(payload, self.settings.signing_key, self.settings.quote_ttl)
         result.pop("methods")
         return result
+
+    def _need_cdek(self) -> Cdek:
+        if not self.cdek:
+            raise ApiError(503, "Доставка СДЭК не настроена")
+        if not self.cdek_limiter.allow("cdek"):
+            raise ApiError(503, "Слишком много запросов, попробуйте через минуту")
+        return self.cdek
+
+    @staticmethod
+    def _city_code(raw) -> int:
+        if isinstance(raw, bool) or not str(raw).isdigit() or not 0 < int(raw) < 10_000_000:
+            raise ApiError(400, "Нужен код города")
+        return int(raw)
+
+    def cities(self, body: dict) -> dict:
+        query = " ".join(str(body.get("query") or "").split())
+        if not 2 <= len(query) <= 60:
+            raise ApiError(400, "query: от 2 до 60 символов")
+        key = "q:" + query.lower()
+        found = self.places.get(key)
+        if found is None:
+            found = {"cities": self._need_cdek().suggest(query)}
+            self.places.put(key, found)
+        return found
+
+    def city(self, body: dict) -> dict:
+        code = self._city_code(body.get("code"))
+        found = self.places.get(f"c:{code}")
+        if found is None:
+            found = self._need_cdek().city(code)
+            if not found:
+                raise ApiError(404, "Город не найден")
+            self.places.put(f"c:{code}", found)
+        return found
+
+    def cdek_points(self, body: dict) -> dict:
+        code = self._city_code(body.get("city_code"))
+        found = self.places.get(f"p:{code}")
+        if found is None:
+            found = {"points": self._need_cdek().points(code)}
+            self.places.put(f"p:{code}", found)
+        return found
+
+    def _grams(self, products: list[dict]) -> int:
+        """Вес берём со своей стороны: из браузера его можно занизить."""
+        total = 0
+        for p in products:
+            grams = WEIGHTS.get(str(p["sku"]).strip())
+            if grams is None:
+                try:
+                    grams = max(int(p.get("grams") or 0), self.settings.default_grams)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError(400, "grams должен быть числом") from exc
+            total += grams * int(p["quantity"])
+        return total
+
+    def _amount(self, body: dict) -> int:
+        """Сумма товаров со слов корзины. Попадает в подпись, перед заказом сверяется в verify."""
+        try:
+            return max(0, int(float(body.get("amount") or 0)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ApiError(400, "amount должен быть числом") from exc
+
+    def _free(self, amount: int, city_code: int | None) -> bool:
+        if not self.settings.free_from or amount < self.settings.free_from or city_code is None:
+            return False
+        try:
+            region = self.city({"code": city_code}).get("region_code")
+        except (ApiError, CdekError):
+            return False
+        return region is not None and region not in self.settings.far_regions
+
+    def cdek_options(self, body: dict) -> dict:
+        if not self.settings.signing_ready:
+            raise ApiError(503, "Доставка СДЭК не настроена")
+        items = self._items(body.get("products"))
+        code, kind = self._city_code(body.get("city_code")), body.get("type")
+        grams = self._grams(body["products"])
+        tariffs = {"pickup": self.settings.cdek_tariff_pickup, "postamat": self.settings.cdek_tariff_postamat,
+                   "courier": self.settings.cdek_tariff_courier}
+        if kind not in tariffs:
+            raise ApiError(400, "type: pickup, postamat или courier")
+        point_id, limit = None, MAX_GRAMS
+        if kind != "courier":
+            point_id = str(body.get("point_id") or "")
+            point = next((p for p in self.cdek_points({"city_code": code})["points"]
+                          if p["id"] == point_id and p["type"] == kind), None)
+            if not point:
+                return {"available": False, "reason": "POINT_NOT_FOUND"}
+            limit = min(limit, point["max_grams"] or limit)
+        if grams > limit:
+            return {"available": False, "reason": "TOO_HEAVY"}
+        side = min(60, max(10, math.ceil((grams * 4) ** (1 / 3))))  # около 4 см³ на грамм
+        key = f"t:{code}:{grams}:{tariffs[kind]}"
+        found = self.cache.get(key)
+        if found is None:
+            found = self._need_cdek().tariff(self.settings.cdek_from, code, grams, (side, side, side),
+                                             tariffs[kind]) or {}
+            self.cache.put(key, found)
+        if not found:
+            return {"available": False, "reason": "NO_TARIFF"}
+        amount = self._amount(body)
+        free = self._free(amount, code)
+        found = {**found, "price": 0 if free else found["price"], "free": free}
+        payload = {
+            "service": "cdek", "free": free, "type": kind, "city_code": code, "tariff": tariffs[kind], "grams": grams,
+            "items": [[i.offer_id, i.quantity] for i in items], "price": found["price"],
+        }
+        if point_id:
+            payload["point_id"] = point_id
+        return {"available": True, "currency": "RUB", **found,
+                "quote": sign(payload, self.settings.signing_key, self.settings.quote_ttl)}
 
     def verify(self, body: dict) -> dict:
         if not self.settings.signing_ready:
@@ -252,16 +386,20 @@ class App:
             return {"ok": False, "reason": "нет цены доставки"}
         if price != data["price"]:
             return {"ok": False, "reason": "цена не совпадает с расчётом"}
+        if data.get("free") and "amount" in body and self._amount(body) < self.settings.free_from:
+            return {"ok": False, "reason": "сумма заказа меньше порога бесплатной доставки"}
         products = body.get("products")
         if products is not None:
             items = [[i.offer_id, i.quantity] for i in self._items(products)]
             if items != data["items"]:
                 return {"ok": False, "reason": "состав заказа изменился"}
-        return {"ok": True, "price": data["price"],
+        return {"ok": True, "price": data["price"], "service": data.get("service", "ozon"),
+                "type": data.get("type"), "city_code": data.get("city_code"),
                 "point_id": data.get("point_id"), "courier": data.get("courier")}
 
 
-ROUTES = {"/api/map": "map", "/api/points": "points", "/api/options": "options", "/api/verify": "verify"}
+ROUTES = {"/api/cities": "cities", "/api/city": "city", "/api/cdek/points": "cdek_points",
+          "/api/cdek/options": "cdek_options", "/api/map": "map", "/api/points": "points", "/api/options": "options", "/api/verify": "verify"}
 
 
 COOKIE = "ozon_oauth_state"
@@ -389,6 +527,9 @@ def _handler(app: App):
                 self._send(200, getattr(app, name)(body))
             except ApiError as exc:
                 self._send(exc.status, {"error": str(exc)})
+            except CdekError as exc:
+                log.warning("cdek %s: %s", path, exc)
+                self._send(exc.status, {"error": "СДЭК сейчас недоступен, попробуйте ещё раз"})
             except OzonError as exc:
                 log.warning("ozon %s: %s", path, exc)
                 self._send(exc.status, {"error": "Ozon сейчас недоступен, попробуйте ещё раз"})
