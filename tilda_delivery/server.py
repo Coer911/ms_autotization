@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from tilda_delivery.oauth import STATE_TTL, OAuthError, SellerOAuth
-from tilda_delivery.ozon import Item, OzonDelivery, OzonError, summarize
+from tilda_delivery.ozon import Item, OzonDelivery, OzonError, UnknownProduct, summarize
 from tilda_delivery.settings import Settings
 from tilda_delivery.signing import BadQuote, sign, verify
 
@@ -220,9 +220,15 @@ class App:
             kwargs = {"courier": (lat, lon)}
         else:
             raise ApiError(400, "Нужен point_id или courier")
-        result = summarize(self._need_ozon().checkout(items, self.settings.delivery_schema, **kwargs))
+        try:
+            result = summarize(self._need_ozon().checkout(items, self.settings.delivery_schema, **kwargs))
+        except UnknownProduct:
+            return {"available": False, "reason": "UNKNOWN_PRODUCT"}
         if not result["available"]:
             return result
+        if self.settings.fixed_price is not None:
+            log.info("расчёт Ozon %s, покупателю %s", result["price"], self.settings.fixed_price)
+            result["price"], result["currency"] = self.settings.fixed_price, "RUB"
         payload = {
             **target,
             "items": [[i.offer_id, i.quantity] for i in items],

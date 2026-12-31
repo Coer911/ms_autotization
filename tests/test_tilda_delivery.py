@@ -118,6 +118,23 @@ def test_options_maps_sku_merges_and_signs(app, fake):
     assert data["price"] == 112 and data["point_id"] == "1001"
 
 
+def test_options_fixed_price_is_signed(fake):
+    settings = Settings(ozon_token="tok", signing_key=KEY, fixed_price=200)
+    app = App(settings, ozon=OzonDelivery("tok", "https://ozon.test", transport=httpx.MockTransport(fake)))
+    r = app.options({"point_id": "1", "products": [{"sku": "A", "quantity": 4}]})
+    assert r["price"] == 200 and app.verify({"quote": r["quote"], "price": 200})["ok"]
+    assert not app.verify({"quote": r["quote"], "price": 112})["ok"]
+    assert load({"TILDA_DELIVERY_FIXED_PRICE": "200"}).fixed_price == 200
+    assert load({"TILDA_DELIVERY_FIXED_PRICE": "0"}).fixed_price == 0 and load({}).fixed_price is None
+
+
+def test_options_unknown_product_is_not_an_outage():
+    api = httpx.MockTransport(lambda r: httpx.Response(400, json={"code": 3, "message": "invalid offer id X"}))
+    app = App(Settings(ozon_token="t", signing_key=KEY), ozon=OzonDelivery("t", "https://ozon.test", transport=api))
+    r = app.options({"point_id": "1", "products": [{"sku": "X", "quantity": 1}]})
+    assert r == {"available": False, "reason": "UNKNOWN_PRODUCT"}
+
+
 def test_options_unavailable_has_no_quote(app, fake):
     fake.checkout = checkout_ok(reason="PICKUP_POINT_DISABLED")
     res = app.options({"point_id": 1, "products": [{"sku": "A", "quantity": 1}]})

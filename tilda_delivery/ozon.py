@@ -25,6 +25,10 @@ class OzonError(RuntimeError):
         self.status = status
 
 
+class UnknownProduct(OzonError):
+    """Артикула нет в кабинете Ozon: этот товар Ozon не доставит."""
+
+
 @dataclass(frozen=True)
 class Item:
     offer_id: str
@@ -66,6 +70,8 @@ class OzonDelivery:
             return self._post(path, body, retry=False)
         if resp.status_code >= 400:
             log.warning("ozon %s: %s %s", path, resp.status_code, _message(resp))
+        if resp.status_code == 400 and "invalid offer id" in _message(resp).lower():
+            raise UnknownProduct("Ozon не знает артикул", 422)
         if resp.status_code in (401, 403):
             raise OzonError("Ozon отклонил токен", 503)
         if resp.status_code >= 400:
@@ -167,6 +173,9 @@ def summarize(checkout: dict) -> dict:
                 date_from = f
             if t and (date_to is None or t > date_to):
                 date_to = t
+    if date_from is None and date_to is None:
+        # У курьера срок приходит в другом виде. В лог идёт только структура, без значений.
+        log.info("ozon checkout без срока: %s", shape((splits[0] or {}).get("delivery_method")))
     return {
         "available": True,
         "price": int(math.ceil(total)),
@@ -175,6 +184,17 @@ def summarize(checkout: dict) -> dict:
         "date_to": date_to.date().isoformat() if date_to else None,
         "methods": methods,
     }
+
+
+def shape(value, depth: int = 0):
+    """Структура ответа без значений."""
+    if depth > 4:
+        return "…"
+    if isinstance(value, dict):
+        return {k: shape(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shape(value[0], depth + 1), f"×{len(value)}"] if value else []
+    return type(value).__name__
 
 
 def _message(resp: httpx.Response) -> str:

@@ -12,19 +12,9 @@ import json
 import logging
 import sys
 
-from tilda_delivery.ozon import Item, OzonError, summarize
+from tilda_delivery.ozon import Item, OzonError, shape, summarize
 from tilda_delivery.server import App, build_client, make_server
 from tilda_delivery.settings import SettingsError, load
-
-
-def _shape(value, depth=0):
-    if depth > 4:
-        return "…"
-    if isinstance(value, dict):
-        return {k: _shape(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_shape(value[0], depth + 1), f"×{len(value)}"] if value else []
-    return type(value).__name__
 
 
 def probe(settings, offer_id: str) -> int:
@@ -41,7 +31,7 @@ def probe(settings, offer_id: str) -> int:
         print("points:", json.dumps(points[:1], ensure_ascii=False))
         if points and offer_id:
             raw = oz.checkout([Item(offer_id, 1)], settings.delivery_schema, point_id=points[0]["id"])
-            print("checkout shape:", json.dumps(_shape(raw), ensure_ascii=False))
+            print("checkout shape:", json.dumps(shape(raw), ensure_ascii=False))
             print("summary:", json.dumps(summarize(raw), ensure_ascii=False, default=str))
     except OzonError as exc:
         print("Ozon:", exc, file=sys.stderr)
