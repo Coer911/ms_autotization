@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt \
     && useradd --uid 10002 --no-create-home --shell /usr/sbin/nologin delivery \
     && install -d -o delivery -g delivery -m 700 /data
 
-COPY tilda_delivery/*.py /app/tilda_delivery/
+COPY tilda_delivery/*.py tilda_delivery/weights.json /app/tilda_delivery/
 
 USER delivery
 EXPOSE 8080

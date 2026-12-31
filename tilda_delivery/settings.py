@@ -6,6 +6,12 @@ import json
 import os
 from dataclasses import dataclass, field
 
+# Коды регионов СДЭК без бесплатной доставки: Сибирь, Дальний Восток, Ямал и Ненецкий АО.
+FAR_REGIONS = frozenset({
+    2, 4, 13, 15, 23, 25, 53, 54, 74, 75,
+    10, 12, 14, 18, 20, 49, 55, 56, 59, 76, 83,
+    6, 77,
+})
 DEFAULT_ORIGINS = ("https://cultura-coffee.ru", "https://www.cultura-coffee.ru")
 
 
@@ -46,7 +52,10 @@ class Settings:
     cdek_tariff_pickup: int = 136  # Посылка склад-склад
     cdek_tariff_postamat: int = 368  # Посылка склад-постамат
     cdek_tariff_courier: int = 137  # Посылка склад-дверь
-    # Вес штуки в граммах, если в карточке Тильды он не заполнен.
+    # Бесплатно от этой суммы товаров, в рублях. 0: бесплатной доставки нет.
+    free_from: int = 0
+    far_regions: frozenset[int] = FAR_REGIONS
+    # Вес штуки в граммах, если артикула нет в weights.json.
     default_grams: int = 500
     origins: tuple[str, ...] = DEFAULT_ORIGINS
     # Артикул товара в Тильде -> offer_id в Ozon. Кого нет в карте, тот идёт как есть.
@@ -128,6 +137,9 @@ def load(env: dict | None = None) -> Settings:
     cdek_base_url = env.get("CDEK_BASE_URL", "").strip().rstrip("/") or "https://api.cdek.ru"
     if not cdek_base_url.startswith("https://"):
         raise SettingsError("CDEK_BASE_URL должен начинаться с https://")
+    far_raw = env.get("TILDA_DELIVERY_FAR_REGIONS", "").replace(",", " ").split()
+    if not all(r.isdigit() for r in far_raw):
+        raise SettingsError("TILDA_DELIVERY_FAR_REGIONS: коды регионов СДЭК через запятую")
     return Settings(
         ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
         ozon_client_id=client_id,
@@ -141,6 +153,8 @@ def load(env: dict | None = None) -> Settings:
         signing_key=signing_key,
         quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),
         delivery_schema=schema,
+        free_from=_int(env, "TILDA_DELIVERY_FREE_FROM", 0, 0, 1_000_000),
+        far_regions=frozenset(int(r) for r in far_raw) or FAR_REGIONS,
         cdek_account=cdek_account,
         cdek_password=cdek_password,
         cdek_base_url=cdek_base_url,

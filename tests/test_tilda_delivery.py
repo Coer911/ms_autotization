@@ -430,6 +430,9 @@ class FakeCdek:
             return httpx.Response(401)
         if path == "/v2/location/suggest/cities":
             return httpx.Response(200, json=[{"code": 137, "full_name": "Санкт-Петербург, Россия"}])
+        if path == "/v2/location/cities":
+            code = int(request.url.params["code"])
+            return httpx.Response(200, json=[{"code": code, "city": "Г", "region_code": {137: 82, 270: 23}[code]}])
         if path == "/v2/deliverypoints":
             page = int(request.url.params["page"])
             loc = {"city": "СПб", "address": "Невский, 1", "latitude": 59.9, "longitude": 30.3}
@@ -462,7 +465,7 @@ def test_cdek_cities_and_points_paged_and_cached(cdek):
 def test_cdek_options_price_weight_and_quote(cdek):
     app, fake = cdek
     body = {"city_code": 137, "type": "pickup", "point_id": "SPB0",
-            "products": [{"sku": "A", "quantity": 2, "grams": 250}, {"sku": "B", "quantity": 1}]}
+            "products": [{"sku": "ALTAYMOUNTH500", "quantity": 1, "grams": 1}, {"sku": "B", "quantity": 1, "grams": 1}]}
     r = app.cdek_options(body)
     assert r["available"] and r["price"] == 245 and (r["days_min"], r["days_max"]) == (2, 4)
     assert json.loads(fake.calls[-1][2])["packages"][0]["weight"] == 1000
@@ -493,3 +496,36 @@ def test_cdek_settings():
     assert App(Settings(signing_key=KEY)).ready()["cdek"] == "missing"
     with pytest.raises(SettingsError):
         load({"CDEK_ACCOUNT": "a"})
+
+
+def test_free_delivery_threshold_and_far_regions(cdek, fake):
+    from dataclasses import replace
+    app, _ = cdek
+    app.settings = replace(app.settings, free_from=3000, fixed_price=200)
+    app.ozon = OzonDelivery("t", "https://ozon.test", transport=httpx.MockTransport(fake))
+    goods = [{"sku": "ALTAYMOUNTH500", "quantity": 1}]
+
+    def cdek_price(code, amount):
+        return app.cdek_options({"city_code": code, "type": "pickup", "point_id": "SPB0",
+                                 "products": goods, "amount": amount})
+
+    def ozon_price(code, amount):
+        return app.options({"point_id": "1", "products": goods, "city_code": code, "amount": amount})
+
+    for price, full in ((cdek_price, 245), (ozon_price, 200)):
+        assert price(137, 2999)["price"] == full
+        assert price(137, 3000)["price"] == 0 and price(137, 3000)["free"]
+        assert price(270, 9000)["price"] == full  # Новосибирск: дальний регион
+        quote = price(137, 3000)["quote"]
+        assert app.verify({"quote": quote, "price": 0, "amount": 3000})["ok"]
+        assert not app.verify({"quote": quote, "price": 0, "amount": 500})["ok"]
+
+
+def test_cdek_global_limit(cdek):
+    from tilda_delivery.server import ApiError
+    app, _ = cdek
+    app.cdek_limiter = RateLimiter(1)
+    app.cities({"query": "Санкт"})
+    with pytest.raises(ApiError):
+        app.cities({"query": "Москва"})
+    assert app.cities({"query": "Санкт"})["cities"]  # из кэша

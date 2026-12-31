@@ -33,6 +33,7 @@ class Cdek:
         self._clock = clock
         self._lock = threading.Lock()
         self._token, self._expires = "", 0.0
+        self._slots = threading.BoundedSemaphore(4)  # не занимаем СДЭК всеми потоками сразу
 
     def close(self) -> None:
         self._http.close()
@@ -59,6 +60,14 @@ class Cdek:
             return self._token
 
     def _call(self, method: str, path: str, **kwargs) -> httpx.Response:
+        if not self._slots.acquire(timeout=5):
+            raise CdekError("Слишком много запросов к СДЭК", 503)
+        try:
+            return self._send(method, path, **kwargs)
+        finally:
+            self._slots.release()
+
+    def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
         token = self._bearer()
         for attempt in (1, 2):
             try:
@@ -94,6 +103,7 @@ class Cdek:
             return None
         c = rows[0]
         return {"code": code, "name": c.get("city") or "", "region": c.get("region") or "",
+                "region_code": c.get("region_code"),
                 "lat": c.get("latitude"), "lon": c.get("longitude")}
 
     def points(self, city_code: int) -> list[dict]:

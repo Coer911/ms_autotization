@@ -4,12 +4,12 @@ GET  /healthz, /readyz
 GET  /oauth/start, /oauth/callback                      -> вход владельца магазина в Ozon
 POST /api/map      {viewport, zoom}                     -> кластеры пунктов на области карты
 POST /api/points   {ids: [...]}                         -> адреса и часы пунктов
-POST /api/options  {point_id | courier:{lat,lon}, products:[{sku, quantity}]}
+POST /api/options  {point_id | courier:{lat,lon}, products:[{sku, quantity}], city_code?, amount?}
                                                         -> цена, срок и подписанный расчёт
 POST /api/cities   {query}                              -> подсказки городов (справочник СДЭК)
 POST /api/city     {code}                               -> название и координаты города
 POST /api/cdek/points  {city_code}                      -> пункты и постаматы СДЭК в городе
-POST /api/cdek/options {city_code, type: pickup|postamat|courier, point_id?, products:[{sku, quantity, grams}]}
+POST /api/cdek/options {city_code, type: pickup|postamat|courier, point_id?, products:[{sku, quantity}], amount}
                                                         -> цена, срок и подписанный расчёт
 POST /api/verify   {quote, price}                       -> проверка подписи и цены перед заказом
 
@@ -26,6 +26,7 @@ import time
 from collections import deque
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from tilda_delivery.cdek import Cdek, CdekError
@@ -42,6 +43,8 @@ MAX_PRODUCTS = 100
 CACHE_TTL = 600
 POINTS_TTL = 6 * 60 * 60
 MAX_GRAMS = 30_000
+CDEK_PER_MINUTE = 120  # общий потолок запросов к СДЭК мимо кэша
+WEIGHTS = json.loads((Path(__file__).parent / "weights.json").read_text(encoding="utf-8"))
 
 
 class ApiError(Exception):
@@ -123,6 +126,7 @@ class App:
         self.cache = Cache()
         self.cdek = cdek or (Cdek(settings.cdek_account, settings.cdek_password, settings.cdek_base_url)
                              if settings.cdek_ready else None)
+        self.cdek_limiter = RateLimiter(CDEK_PER_MINUTE)
         self.places = Cache(ttl=POINTS_TTL, size=300)
 
     def _auth_state(self) -> str:
@@ -242,8 +246,13 @@ class App:
         if self.settings.fixed_price is not None:
             log.info("расчёт Ozon %s, покупателю %s", result["price"], self.settings.fixed_price)
             result["price"], result["currency"] = self.settings.fixed_price, "RUB"
+        city_code = self._city_code(body["city_code"]) if body.get("city_code") is not None else None
+        result["free"] = self._free(self._amount(body), city_code)
+        if result["free"]:
+            result["price"] = 0
         payload = {
             **target,
+            "service": "ozon", "free": result["free"], "city_code": city_code,
             "items": [[i.offer_id, i.quantity] for i in items],
             "price": result["price"],
             "methods": result["methods"],
@@ -255,6 +264,8 @@ class App:
     def _need_cdek(self) -> Cdek:
         if not self.cdek:
             raise ApiError(503, "Доставка СДЭК не настроена")
+        if not self.cdek_limiter.allow("cdek"):
+            raise ApiError(503, "Слишком много запросов, попробуйте через минуту")
         return self.cdek
 
     @staticmethod
@@ -293,16 +304,33 @@ class App:
         return found
 
     def _grams(self, products: list[dict]) -> int:
+        """Вес берём со своей стороны: из браузера его можно занизить."""
         total = 0
         for p in products:
-            try:
-                grams = int(p.get("grams") or 0)
-            except (TypeError, ValueError) as exc:
-                raise ApiError(400, "grams должен быть числом") from exc
-            if grams < 0:
-                raise ApiError(400, "grams не может быть отрицательным")
-            total += (grams or self.settings.default_grams) * int(p["quantity"])
+            grams = WEIGHTS.get(str(p["sku"]).strip())
+            if grams is None:
+                try:
+                    grams = max(int(p.get("grams") or 0), self.settings.default_grams)
+                except (TypeError, ValueError) as exc:
+                    raise ApiError(400, "grams должен быть числом") from exc
+            total += grams * int(p["quantity"])
         return total
+
+    def _amount(self, body: dict) -> int:
+        """Сумма товаров со слов корзины. Попадает в подпись, перед заказом сверяется в verify."""
+        try:
+            return max(0, int(float(body.get("amount") or 0)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ApiError(400, "amount должен быть числом") from exc
+
+    def _free(self, amount: int, city_code: int | None) -> bool:
+        if not self.settings.free_from or amount < self.settings.free_from or city_code is None:
+            return False
+        try:
+            region = self.city({"code": city_code}).get("region_code")
+        except (ApiError, CdekError):
+            return False
+        return region is not None and region not in self.settings.far_regions
 
     def cdek_options(self, body: dict) -> dict:
         if not self.settings.signing_ready:
@@ -333,8 +361,11 @@ class App:
             self.cache.put(key, found)
         if not found:
             return {"available": False, "reason": "NO_TARIFF"}
+        amount = self._amount(body)
+        free = self._free(amount, code)
+        found = {**found, "price": 0 if free else found["price"], "free": free}
         payload = {
-            "service": "cdek", "type": kind, "city_code": code, "tariff": tariffs[kind], "grams": grams,
+            "service": "cdek", "free": free, "type": kind, "city_code": code, "tariff": tariffs[kind], "grams": grams,
             "items": [[i.offer_id, i.quantity] for i in items], "price": found["price"],
         }
         if point_id:
@@ -355,6 +386,8 @@ class App:
             return {"ok": False, "reason": "нет цены доставки"}
         if price != data["price"]:
             return {"ok": False, "reason": "цена не совпадает с расчётом"}
+        if data.get("free") and "amount" in body and self._amount(body) < self.settings.free_from:
+            return {"ok": False, "reason": "сумма заказа меньше порога бесплатной доставки"}
         products = body.get("products")
         if products is not None:
             items = [[i.offer_id, i.quantity] for i in self._items(products)]
