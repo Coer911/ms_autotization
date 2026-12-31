@@ -35,6 +35,8 @@ class Settings:
     quote_ttl: int = 2 * 60 * 60
     # Схема доставки для /v2/delivery/checkout: MIX, FBO или FBS.
     delivery_schema: str = "MIX"
+    # Цена для покупателя в рублях. None: сумма из расчёта Ozon.
+    fixed_price: int | None = None
     origins: tuple[str, ...] = DEFAULT_ORIGINS
     # Артикул товара в Тильде -> offer_id в Ozon. Кого нет в карте, тот идёт как есть.
     sku_map: dict[str, str] = field(default_factory=dict)
@@ -117,6 +119,8 @@ def load(env: dict | None = None) -> Settings:
         signing_key=signing_key,
         quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),
         delivery_schema=schema,
+        fixed_price=(_int(env, "TILDA_DELIVERY_FIXED_PRICE", 0, 0, 100_000)
+                     if env.get("TILDA_DELIVERY_FIXED_PRICE", "").strip() else None),
         origins=origins,
         sku_map=sku_map,
         rate_per_minute=_int(env, "TILDA_DELIVERY_RATE", 60, 1, 10_000),
