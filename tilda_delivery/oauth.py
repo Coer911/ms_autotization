@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -70,6 +72,8 @@ class SellerOAuth:
         self._lock = threading.Lock()
         self._states: dict[str, float] = {}
         self._access, self._refresh, self._expires = "", "", 0.0
+        self._rejected = ""  # access_token, на который Ozon ответил 401
+        self._unsaved = False  # пара в памяти новее, чем на диске
         self._load()
 
     def close(self) -> None:
@@ -124,9 +128,12 @@ class SellerOAuth:
         if not data.get("refresh_token"):
             raise OAuthError("Ozon не вернул refresh_token")
         with self._lock:
+            before = (self._access, self._refresh, self._expires)
             try:
-                self._apply(data)
+                with self._file_lock():
+                    self._apply(data)
             except OSError as exc:
+                self._access, self._refresh, self._expires = before
                 log.error("oauth: токен не сохранён на диск: %s", type(exc).__name__)
                 raise OAuthError("Доступ получен, но не сохранился на диск: проверьте том /data") from exc
 
@@ -134,25 +141,48 @@ class SellerOAuth:
 
     def __call__(self) -> str:
         with self._lock:
-            if self._access and self._clock() < self._expires - MARGIN:
+            if self._fresh():
                 return self._access
             if not self._refresh:
                 raise OzonError("Магазин не подтвердил доступ: откройте /oauth/start", 503)
-            data = self._request({"grant_type": "refresh_token", "refresh_token": self._refresh})
+            lock = self._file_lock()
             try:
-                self._apply(data)
-            except OSError as exc:
-                # Работаем с парой в памяти; старый refresh_token на диске Ozon держит ещё 1 ч 5 мин.
-                log.error("oauth: новая пара токенов не сохранена на диск: %s", type(exc).__name__)
-            return self._access
+                lock.__enter__()
+            except OSError:
+                lock = contextlib.nullcontext()
+            try:
+                # Пару мог обновить другой процесс (probe): тогда берём её с диска.
+                if not self._unsaved:
+                    self._load()
+                    if self._fresh():
+                        return self._access
+                data = self._request({"grant_type": "refresh_token", "refresh_token": self._refresh})
+                try:
+                    self._apply(data)
+                    self._unsaved = False
+                except OSError as exc:
+                    # Работаем с парой в памяти; старый refresh_token на диске Ozon держит ещё 1 ч 5 мин.
+                    self._unsaved = True
+                    log.error("oauth: новая пара токенов не сохранена на диск: %s", type(exc).__name__)
+                return self._access
+            finally:
+                lock.__exit__(None, None, None)
 
     def invalidate(self, token: str) -> None:
         """Сбрасывает access_token, если его ещё не обновил другой поток."""
         with self._lock:
-            if self._access == token:
-                self._access, self._expires = "", 0.0
+            self._rejected = token
 
     # --- внутреннее ---
+
+    def _fresh(self) -> bool:
+        return bool(self._access) and self._access != self._rejected and self._clock() < self._expires - MARGIN
+
+    @contextlib.contextmanager
+    def _file_lock(self):
+        with open(self._file.with_name(self._file.name + ".lock"), "w") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
 
     def _request(self, params: dict) -> dict:
         try:
@@ -193,11 +223,12 @@ class SellerOAuth:
     def _load(self) -> None:
         try:
             data = json.loads(self._file.read_text())
-            self._access = str(data["access_token"])
-            self._expires = float(data["expires_at"])
-            self._refresh = str(data["refresh_token"])
+            access, refresh, expires = str(data["access_token"]), str(data["refresh_token"]), float(data["expires_at"])
+            if self._seller and str(_claims(access).get("sub") or "") != self._seller:
+                log.error("oauth: сохранённый токен от другого магазина, нужен новый вход")
+                return
+            self._access, self._refresh, self._expires = access, refresh, expires
         except FileNotFoundError:
             return
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            self._access, self._refresh, self._expires = "", "", 0.0
+        except (OSError, ValueError, KeyError, TypeError, OAuthError) as exc:
             log.error("oauth: файл токена не прочитан: %s", type(exc).__name__)

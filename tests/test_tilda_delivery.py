@@ -327,6 +327,42 @@ def test_oauth_401_retries_once_with_new_token(seller):
     assert seen == [f"Bearer {_jwt('60328', 1)}", f"Bearer {_jwt('60328', 2)}"]
 
 
+def test_oauth_unwritable_disk_fails_login(seller):
+    from tilda_delivery.oauth import OAuthError
+    auth = seller.make()
+    auth._file = seller.file.parent / "нет" / "t.json"
+    with pytest.raises(OAuthError):
+        _login(auth)
+    assert not auth.authorized
+
+
+def test_oauth_refresh_survives_disk_error(seller):
+    auth = seller.make()
+    _login(auth)
+    auth._file = seller.file.parent / "нет" / "t.json"
+    for n in (2, 3):
+        seller.now[0] += 3600
+        assert auth() == _jwt("60328", n)
+    assert seller.fake.calls[2]["refresh_token"] == "r2"
+
+
+def test_oauth_saved_token_of_other_shop_ignored(seller):
+    auth = seller.make()
+    _login(auth)
+    data = json.loads(seller.file.read_text())
+    seller.file.write_text(json.dumps({**data, "access_token": _jwt("999")}))
+    assert not seller.make().authorized
+
+
+def test_oauth_two_processes_share_rotated_token(seller):
+    server = seller.make()
+    _login(server)
+    probe = seller.make()
+    seller.now[0] += 3600
+    probe()
+    assert server() == _jwt("60328", 2) and len(seller.fake.calls) == 2
+
+
 def test_oauth_http_flow(seller):
     from urllib.parse import parse_qs, urlparse
     app = App(Settings(signing_key=KEY, ozon_client_id="cid", ozon_client_secret="sec"), oauth=seller.make())
