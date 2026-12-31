@@ -1,0 +1,89 @@
+"""Настройки из окружения. Секретов в коде нет."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+
+DEFAULT_ORIGINS = ("https://cultura-coffee.ru", "https://www.cultura-coffee.ru")
+
+
+class SettingsError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Settings:
+    # OAuth-токен приложения «Ozon Доставка» в кабинете продавца. Api-Key не подходит.
+    ozon_token: str = ""
+    ozon_base_url: str = "https://api-seller.ozon.ru"
+    # Ключ подписи расчёта доставки. Без него /api/options не работает.
+    signing_key: str = ""
+    # Сколько секунд действует подписанный расчёт.
+    quote_ttl: int = 2 * 60 * 60
+    # Схема доставки для /v2/delivery/checkout: MIX, FBO или FBS.
+    delivery_schema: str = "MIX"
+    origins: tuple[str, ...] = DEFAULT_ORIGINS
+    # Артикул товара в Тильде -> offer_id в Ozon. Кого нет в карте, тот идёт как есть.
+    sku_map: dict[str, str] = field(default_factory=dict)
+    # Запросов в минуту с одного IP.
+    rate_per_minute: int = 60
+    host: str = "0.0.0.0"
+    port: int = 8080
+
+    @property
+    def ozon_ready(self) -> bool:
+        return bool(self.ozon_token)
+
+    @property
+    def signing_ready(self) -> bool:
+        return len(self.signing_key) >= 32
+
+
+def _int(env: dict, name: str, default: int, low: int, high: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{name} должен быть целым числом") from exc
+    if not low <= value <= high:
+        raise SettingsError(f"{name} должен быть от {low} до {high}")
+    return value
+
+
+def load(env: dict | None = None) -> Settings:
+    env = os.environ if env is None else env
+    schema = env.get("TILDA_DELIVERY_SCHEMA", "MIX").strip().upper() or "MIX"
+    if schema not in {"MIX", "FBO", "FBS"}:
+        raise SettingsError("TILDA_DELIVERY_SCHEMA должен быть MIX, FBO или FBS")
+    origins_raw = env.get("TILDA_DELIVERY_ORIGINS", "").strip()
+    origins = tuple(o.strip().rstrip("/") for o in origins_raw.split(",") if o.strip()) or DEFAULT_ORIGINS
+    sku_map_raw = env.get("TILDA_DELIVERY_SKU_MAP", "").strip()
+    sku_map: dict[str, str] = {}
+    if sku_map_raw:
+        try:
+            parsed = json.loads(sku_map_raw)
+        except json.JSONDecodeError as exc:
+            raise SettingsError("TILDA_DELIVERY_SKU_MAP должен быть JSON-объектом") from exc
+        if not isinstance(parsed, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and k and v for k, v in parsed.items()
+        ):
+            raise SettingsError("TILDA_DELIVERY_SKU_MAP: {\"артикул Тильды\": \"offer_id\"}")
+        sku_map = parsed
+    signing_key = env.get("TILDA_DELIVERY_SIGNING_KEY", "")
+    if signing_key and len(signing_key) < 32:
+        raise SettingsError("TILDA_DELIVERY_SIGNING_KEY короче 32 символов")
+    return Settings(
+        ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
+        ozon_base_url=env.get("OZON_DELIVERY_BASE_URL", "https://api-seller.ozon.ru").strip().rstrip("/"),
+        signing_key=signing_key,
+        quote_ttl=_int(env, "TILDA_DELIVERY_QUOTE_TTL", 2 * 60 * 60, 60, 24 * 60 * 60),
+        delivery_schema=schema,
+        origins=origins,
+        sku_map=sku_map,
+        rate_per_minute=_int(env, "TILDA_DELIVERY_RATE", 60, 1, 10_000),
+        port=_int(env, "PORT", 8080, 1, 65535),
+    )
