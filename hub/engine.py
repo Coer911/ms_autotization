@@ -42,6 +42,7 @@ class Engine:
         sheet = next((a for a in automations if a.kind == "logistics_sheet"), None)
         for automation in automations:
             automation._storage = ctx.storage
+            automation._settings = ctx.settings
             if automation.kind == "logistics_publish":
                 automation.sheet = sheet
 
@@ -122,6 +123,7 @@ class Engine:
                 detail = f"повтор после {existing.next_at}"
             return Outcome(a.name, obj.label, "already", detail)
         self.ctx.event = event
+        self.ctx.force = mode == "force"
         return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
 
     async def _run(self, a: Automation, key: str, label: str, work) -> Outcome:

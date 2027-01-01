@@ -5,6 +5,9 @@
 сообщение. Позиции читаются из МойСклад; пустой заказ и сбой Telegram уходят
 в повтор, заказ из очереди не пропадает.
 
+После пробного режима заказ, который уже отметился ключом dry:…, досылается
+на ближайшем событии: живой ключ dry-run не занимает.
+
 Чат — HUB_NOTIFY_CHAT (пусто — HUB_ALERT_CHAT). Токен — TELEGRAM_BOT_TOKEN.
 В МойСклад автоматизация не пишет.
 """
@@ -100,15 +103,33 @@ def split_telegram(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return parts
 
 
-async def load_assortment(ctx: Context, row: dict) -> dict:
-    assortment = dict(row.get("assortment") or {})
-    if assortment.get("name"):
-        return assortment
+def _kind(assortment: dict) -> str:
+    return str((assortment.get("meta") or {}).get("type") or "")
+
+
+async def _fetch(ctx: Context, assortment: dict) -> dict:
     meta = assortment.get("meta") or {}
     href, kind = meta.get("href", ""), meta.get("type", "")
     if href and kind:
         return await ctx.ms.entity(kind, entity_id(href))
     return assortment
+
+
+async def load_assortment(ctx: Context, row: dict) -> dict:
+    assortment = dict(row.get("assortment") or {})
+    if not assortment.get("name"):
+        assortment = await _fetch(ctx, assortment)
+    if _kind(assortment) != "consignment":
+        return assortment
+    parent_ref = dict(assortment.get("assortment") or {})
+    parent = parent_ref if parent_ref.get("article") or parent_ref.get("name") else await _fetch(ctx, parent_ref)
+    merged = dict(parent)
+    merged["name"] = assortment.get("name") or parent.get("name") or ""
+    merged["article"] = parent.get("article") or assortment.get("article") or ""
+    merged["code"] = parent.get("code") or assortment.get("code") or ""
+    merged["barcodes"] = assortment.get("barcodes") or parent.get("barcodes") or []
+    merged["meta"] = assortment.get("meta") or parent.get("meta") or {}
+    return merged
 
 
 @register
@@ -120,8 +141,18 @@ class OrderTelegram(Automation):
         "entity": "customerorder",
     }
 
-    def wants(self, obj: Entity, event: Event) -> bool:
-        return event.is_new or event.action == "CREATE"
+    async def wants(self, obj: Entity, event: Event) -> bool:
+        if event.is_new or event.action == "CREATE":
+            return True
+        settings = getattr(self, "_settings", None)
+        storage = getattr(self, "_storage", None)
+        if settings is None or storage is None or settings.dry_run:
+            return False
+        live = await storage.run(self.name, obj.id)
+        if live and live.status in ("done", "skipped", "dead", "running"):
+            return False
+        dry = await storage.run(self.name, f"dry:{obj.id}")
+        return bool(dry and dry.status == "done")
 
     def key(self, obj: Entity, event: Event | None) -> str:
         return obj.id
@@ -133,19 +164,25 @@ class OrderTelegram(Automation):
         chat = self._chat(ctx)
         if not chat:
             raise ChannelError("не задан чат: HUB_NOTIFY_CHAT или HUB_ALERT_CHAT")
-        rows = await ctx.ms.positions(obj.type, obj.id)
-        if not rows:
-            raise ChannelError(f"у заказа {obj.name} ещё нет позиций")
-        blocks = []
-        for row in rows:
-            assortment = await load_assortment(ctx, row)
-            blocks.append(format_position(row, assortment, obj.date))
-        text = format_order_message(obj, blocks)
         key = ctx.run_key(self, self.key(obj, None))
+        text_key = f"order_telegram:text:{self.name}:{key}"
+        saved = None if ctx.force else await ctx.storage.get(text_key)
+        if saved:
+            text = saved
+        else:
+            rows = await ctx.ms.positions(obj.type, obj.id)
+            if not rows:
+                raise ChannelError(f"у заказа {obj.name} ещё нет позиций")
+            blocks = []
+            for row in rows:
+                assortment = await load_assortment(ctx, row)
+                blocks.append(format_position(row, assortment, obj.date))
+            text = format_order_message(obj, blocks)
+            await ctx.storage.set(text_key, text)
         sent = []
         for i, part in enumerate(split_telegram(text)):
             step = f"telegram:{i}"
-            if await ctx.step_done(self, key, step):
+            if not ctx.force and await ctx.step_done(self, key, step):
                 sent.append(f"telegram {chat}: часть {i + 1} уже ушла")
                 continue
             result = await ctx.channels.telegram_message(chat, part)

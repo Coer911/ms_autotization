@@ -86,6 +86,7 @@ class Context:
     settings: Settings
     log: logging.Logger
     writes: list[dict] = field(default_factory=list)   # записи в МойСклад (и пробные)
+    force: bool = False                               # ручной --force: шаги выполнить заново
 
     def run_key(self, automation: Automation, key: str) -> str:
         """В dry-run свой ключ: пробные прогоны не блокируют настоящую работу."""

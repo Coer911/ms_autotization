@@ -63,6 +63,7 @@ class FakeMoySklad:
         self.free_stock: dict[tuple[str, str], float] = {}
         self.positions: dict[str, list[dict]] = {}
         self.products: dict[str, dict] = {}
+        self.consignments: dict[str, dict] = {}
         self._clock = 0
         self.add_field("demand", "УПД отправлен", "string")
 
@@ -127,6 +128,16 @@ class FakeMoySklad:
                    "barcodes": [{"ean13": b} for b in (barcodes or [])]}
         self.products[id_] = product
         return product
+
+    def add_consignment(self, product: dict, label: str = "партия",
+                        barcodes: list[str] | None = None) -> dict:
+        id_ = str(uuid.uuid4())
+        consignment = {**meta("consignment", id_), "id": id_,
+                       "name": f"{product['name']} / {label}", "label": label,
+                       "code": f"batch-{label}", "barcodes": [{"ean13": b} for b in (barcodes or [])],
+                       "assortment": {"meta": product["meta"]}}
+        self.consignments[id_] = consignment
+        return consignment
 
     def add_order_line(self, order: dict, product: dict, quantity: float = 1,
                        price_kop: int = 0, discount: float = 0, expand: bool = True) -> dict:
@@ -260,6 +271,9 @@ class FakeMoySklad:
         if m := re.fullmatch(r"entity/product/([\w-]+)", path):
             product = self.products.get(m.group(1))
             return httpx.Response(200, json=product) if product else error(404, "нет товара")
+        if m := re.fullmatch(r"entity/consignment/([\w-]+)", path):
+            consignment = self.consignments.get(m.group(1))
+            return httpx.Response(200, json=consignment) if consignment else error(404, "нет партии")
         if m := re.fullmatch(r"entity/(\w+)", path):
             if method == "POST" and m.group(1) in self.db:
                 return self.create_doc(m.group(1), body or {})
@@ -286,6 +300,8 @@ class FakeMoySklad:
                     pid = href.rstrip("/").rsplit("/", 1)[-1] if href else assortment.get("id", "")
                     if pid in self.products and not assortment.get("name"):
                         item["assortment"] = self.products[pid]
+                    elif pid in self.consignments and not assortment.get("name"):
+                        item["assortment"] = self.consignments[pid]
                     filled.append(item)
                 rows = filled
             limit, offset = int(q.get("limit", 1000)), int(q.get("offset", 0))

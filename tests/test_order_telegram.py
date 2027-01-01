@@ -166,3 +166,65 @@ def test_header_without_channel(fake):
     order = fake.add_order("0009")
     obj = from_api("customerorder", order)
     assert format_order_message(obj, ["A"]) == "Заказ <0009> добавлен:\nA"
+
+
+async def test_dry_run_order_is_sent_after_going_live(fake, make_hub):
+    hub = await make_hub(PARAMS, dry_run=True)
+    _ready(hub)
+    order, product = _order(fake, "0010")
+    await webhook(hub, fake, "customerorder", order["id"], "dry", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert hub.channels.messages == []
+    hub.settings.dry_run = False
+    fake.set_state("customerorder", order["id"], "Подтверждён")
+    await webhook(hub, fake, "customerorder", order["id"], "live", action="UPDATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert len(hub.channels.messages) == 1
+    assert product["article"] in hub.channels.messages[0]["text"]
+    await webhook(hub, fake, "customerorder", order["id"], "live2", action="UPDATE")
+    assert await hub.tick() == []
+    assert len(hub.channels.messages) == 1
+
+
+async def test_consignment_takes_article_from_product(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    order = fake.add_order("0011")
+    product = fake.add_product("Зерно", article="BEAN-1", barcodes=["333"])
+    batch = fake.add_consignment(product, label="март")
+    fake.add_order_line(order, batch, quantity=1, price_kop=25000)
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    text = hub.channels.messages[0]["text"]
+    assert text.split("\n")[1] == "BEAN-1"
+    assert "333" in text
+    assert "Зерно / март" in text
+
+
+async def test_retry_resends_saved_text_not_changed_lines(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    hub.channels.fail["telegram"] = 1
+    order, product = _order(fake, "0012")
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["failed"]
+    product["name"] = "Другое имя"
+    product["article"] = "OTHER"
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert "PETCUP300/CAP100" in hub.channels.messages[0]["text"]
+    assert "OTHER" not in hub.channels.messages[0]["text"]
+
+
+async def test_force_run_sends_again(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    order, _ = _order(fake, "0013")
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    obj = await hub.engine.load("customerorder", order["id"])
+    again = await hub.engine.execute(hub.engine.by_name["order_telegram"], obj,
+                                     Event("customerorder", order["id"], "MANUAL"), mode="force")
+    assert again.status == "done"
+    assert len(hub.channels.messages) == 2
