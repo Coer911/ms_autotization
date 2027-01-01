@@ -62,6 +62,8 @@ class FakeMoySklad:
         self.after_create: list = []
         self.free_stock: dict[tuple[str, str], float] = {}
         self.positions: dict[str, list[dict]] = {}
+        self.products: dict[str, dict] = {}
+        self.consignments: dict[str, dict] = {}
         self._clock = 0
         self.add_field("demand", "УПД отправлен", "string")
 
@@ -118,6 +120,38 @@ class FakeMoySklad:
     def add_order(self, number: str, state: str = "Новый", agent: dict | None = None,
                   sum_kop: int = 1234560, organization: str = "ИП Культура") -> dict:
         return self._document("customerorder", number, state, agent, sum_kop, organization, True)
+
+    def add_product(self, name: str, article: str = "", barcodes: list[str] | None = None,
+                    code: str = "") -> dict:
+        id_ = str(uuid.uuid4())
+        product = {**meta("product", id_), "id": id_, "name": name, "article": article, "code": code,
+                   "barcodes": [{"ean13": b} for b in (barcodes or [])]}
+        self.products[id_] = product
+        return product
+
+    def add_consignment(self, product: dict, label: str = "партия",
+                        barcodes: list[str] | None = None) -> dict:
+        id_ = str(uuid.uuid4())
+        consignment = {**meta("consignment", id_), "id": id_,
+                       "name": f"{product['name']} / {label}", "label": label,
+                       "code": f"batch-{label}", "barcodes": [{"ean13": b} for b in (barcodes or [])],
+                       "assortment": {"meta": product["meta"]}}
+        self.consignments[id_] = consignment
+        return consignment
+
+    def add_order_line(self, order: dict, product: dict, quantity: float = 1,
+                       price_kop: int = 0, discount: float = 0, expand: bool = True) -> dict:
+        """Позиция заказа. expand=False — как без expand=assortment: только meta."""
+        assortment = product if expand else {"meta": product["meta"]}
+        rows = list(self.positions.get(order["id"], []))
+        rows.append({"quantity": quantity, "price": price_kop, "discount": discount,
+                     "assortment": assortment})
+        self.set_positions("customerorder", order["id"], rows)
+        stored = self.positions[order["id"]][-1]
+        stored["discount"] = discount
+        if expand:
+            stored["assortment"] = product
+        return stored
 
     def add_demand(self, number: str, state: str = "Отгружен", agent: dict | None = None,
                    order: dict | None = None, email: str | None = None, sum_kop: int = 1234560,
@@ -234,6 +268,12 @@ class FakeMoySklad:
         if path.startswith("download/"):
             return httpx.Response(302, headers={
                 "Location": "https://files.moysklad.example/" + path.split("/", 1)[1]})
+        if m := re.fullmatch(r"entity/product/([\w-]+)", path):
+            product = self.products.get(m.group(1))
+            return httpx.Response(200, json=product) if product else error(404, "нет товара")
+        if m := re.fullmatch(r"entity/consignment/([\w-]+)", path):
+            consignment = self.consignments.get(m.group(1))
+            return httpx.Response(200, json=consignment) if consignment else error(404, "нет партии")
         if m := re.fullmatch(r"entity/(\w+)", path):
             if method == "POST" and m.group(1) in self.db:
                 return self.create_doc(m.group(1), body or {})
@@ -249,10 +289,25 @@ class FakeMoySklad:
         if m := re.fullmatch(r"entity/(customerorder|demand)/([\w-]+)/positions", path):
             if m.group(2) not in self.db[m.group(1)]:
                 return error(404, "нет документа")
-            rows = self.positions.get(m.group(2), [])
+            rows = list(self.positions.get(m.group(2), []))
+            expand = q.get("expand", "")
+            if "assortment" in expand.split(","):
+                filled = []
+                for row in rows:
+                    item = dict(row)
+                    assortment = dict(item.get("assortment") or {})
+                    href = (assortment.get("meta") or {}).get("href", "")
+                    pid = href.rstrip("/").rsplit("/", 1)[-1] if href else assortment.get("id", "")
+                    if pid in self.products and not assortment.get("name"):
+                        item["assortment"] = self.products[pid]
+                    elif pid in self.consignments and not assortment.get("name"):
+                        item["assortment"] = self.consignments[pid]
+                    filled.append(item)
+                rows = filled
+            limit, offset = int(q.get("limit", 1000)), int(q.get("offset", 0))
             return httpx.Response(200, json={"meta": {
                 "href": f"{BASE}/{path}", "type": f"{m.group(1)}position", "size": len(rows),
-                "limit": 1000, "offset": 0}, "rows": rows})
+                "limit": limit, "offset": offset}, "rows": rows[offset:offset + limit]})
         if m := re.fullmatch(r"entity/(\w+)/([\w-]+)(?:/(export|publication))?", path):
             t, id_, sub = m.groups()
             if t in self.db:

@@ -28,6 +28,7 @@ import importlib
 import inspect
 import logging
 import pkgutil
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar
@@ -39,6 +40,10 @@ from ..moysklad import MoySklad
 from ..moysklad import fields as ms_fields
 from ..settings import Settings
 from ..storage import Storage
+
+# режим текущего запуска: normal | retry | force. ContextVar, не поле общего Context:
+# параллельный force и обычная отправка не должны перетирать друг друга.
+run_mode: ContextVar[str] = ContextVar("hub_run_mode", default="normal")
 
 REGISTRY: dict[str, type[Automation]] = {}
 

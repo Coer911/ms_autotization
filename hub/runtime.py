@@ -68,7 +68,8 @@ class Hub:
     # ── единицы работы (их же зовут CLI и тесты) ────────────────────────────
 
     async def tick(self) -> list[Outcome]:
-        return await self.engine.process() + await self.engine.retry_due()
+        return (await self.engine.process() + await self.engine.retry_due()
+                + await self.engine.catch_up_live())
 
     async def poll_once(self) -> int:
         added = 0

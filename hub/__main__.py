@@ -150,6 +150,10 @@ async def cmd_check(s: Settings) -> int:
                                   if s.smtp_host else "почта не настроена (SMTP_HOST)")
     (ok if s.telegram_token else warn)("Telegram: токен задан" if s.telegram_token
                                        else "Telegram не настроен (TELEGRAM_BOT_TOKEN)")
+    if any(a.kind == "order_telegram" for a in autos):
+        chat = s.notify_chat or s.alert_chat
+        (ok if chat else warn)("чат заказов задан" if chat
+                               else "order_telegram: нет HUB_NOTIFY_CHAT и HUB_ALERT_CHAT")
     print("\nГотово к работе" if not errors else f"\nПроблем: {errors}")
     return 1 if errors else 0
 

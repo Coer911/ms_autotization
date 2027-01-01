@@ -54,6 +54,13 @@ automations:
     file_title: "Счёт"
     channels: [email]
 
+  # каждый новый заказ покупателя — одно сообщение в Telegram (формат TopSeller).
+  # чат: HUB_NOTIFY_CHAT, пусто — HUB_ALERT_CHAT. Токен: TELEGRAM_BOT_TOKEN.
+  # повтор вебхука второе сообщение не шлёт; сбой Telegram — повтор, заказ не теряется.
+  # HUB_DRY_RUN=1: в журнал пишется текст, в Telegram ничего не уходит.
+  order_telegram:
+    enabled: true
+
   # складу в Telegram: заказ собран
   order_assembled:
     enabled: false

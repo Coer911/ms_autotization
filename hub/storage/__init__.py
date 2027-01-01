@@ -352,6 +352,13 @@ class Storage:
                                        .limit(limit))).all()
         return [Run(**r._mapping) for r in rows]
 
+    async def runs_with_prefix(self, automation: str, prefix: str) -> list[Run]:
+        """Запуски автоматизации, чей ключ начинается с prefix. Для досылки после dry-run."""
+        q = select(runs).where(runs.c.automation == automation).where(runs.c.key.startswith(prefix))
+        async with self._ro() as conn:
+            rows = (await conn.execute(q)).all()
+        return [Run(**r._mapping) for r in rows]
+
     async def journal(self, limit: int = 50, *, automation: str = "", entity_id: str = "",
                       status: str = "") -> list[Run]:
         q = select(runs)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .automations import Automation, Context, Skip, call_wants
+from .automations import Automation, Context, Skip, call_wants, run_mode
 from .entities import TYPES, Entity, from_api
 from .events import Event, merge
 from .moysklad import NotFound
@@ -42,6 +42,7 @@ class Engine:
         sheet = next((a for a in automations if a.kind == "logistics_sheet"), None)
         for automation in automations:
             automation._storage = ctx.storage
+            automation._settings = ctx.settings
             if automation.kind == "logistics_publish":
                 automation.sheet = sheet
 
@@ -122,7 +123,11 @@ class Engine:
                 detail = f"повтор после {existing.next_at}"
             return Outcome(a.name, obj.label, "already", detail)
         self.ctx.event = event
-        return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
+        token = run_mode.set(mode)
+        try:
+            return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
+        finally:
+            run_mode.reset(token)
 
     async def _run(self, a: Automation, key: str, label: str, work) -> Outcome:
         storage = self.ctx.storage
@@ -172,6 +177,40 @@ class Engine:
                 continue
             event = Event(entity=obj.type, entity_id=obj.id, action="RETRY", source="retry")
             out.append(await self.execute(a, obj, event, mode="retry", key=run.key))
+        return out
+
+    async def catch_up_live(self) -> list[Outcome]:
+        """После HUB_DRY_RUN=0 дослать заказы, которые отметились только ключом dry:…."""
+        if self.ctx.settings.dry_run:
+            return []
+        out = []
+        limit = self.ctx.settings.worker_batch
+        for a in self.automations:
+            if a.kind != "order_telegram":
+                continue
+            taken = 0
+            for dry in await self.ctx.storage.runs_with_prefix(a.name, "dry:"):
+                if taken >= limit:
+                    break
+                if dry.status != "done":
+                    continue
+                live_key = dry.key.removeprefix("dry:")
+                live = await self.ctx.storage.run(a.name, live_key)
+                if live and live.status in ("done", "skipped", "dead", "running", "failed"):
+                    continue
+                obj = await self.load(dry.entity, dry.entity_id)
+                if obj is None:
+                    started, _ = await self.ctx.storage.try_start(
+                        a.name, live_key, entity=dry.entity, entity_id=dry.entity_id,
+                        label=dry.label or dry.entity_id, lease=self.lease)
+                    if started:
+                        await self.ctx.storage.finish(a.name, live_key, "skipped", "сущность удалена")
+                        out.append(Outcome(a.name, dry.label or dry.entity_id, "skipped", "сущность удалена"))
+                    taken += 1
+                    continue
+                event = Event(entity=obj.type, entity_id=obj.id, action="CATCHUP", source="catchup")
+                out.append(await self.execute(a, obj, event, mode="normal", key=live_key))
+                taken += 1
         return out
 
     async def scheduled(self, now: datetime | None = None) -> list[Outcome]:
