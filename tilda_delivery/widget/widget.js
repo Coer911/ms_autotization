@@ -8,19 +8,17 @@
     variants: { ozon: 'Ozon', cdek: 'СДЭК' },
     freeFrom: 3000,
     city: { code: 137, name: 'Санкт-Петербург' },
-    tiles: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-    credit: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+    mapKey: '', // пусто: берём ключ Яндекс Карт из настроек корзины Тильды
   }, window.ccrDelivery);
   const NAMES = { ozon: 'Ozon', cdek: 'СДЭК' };
   const TYPES = { pickup: 'Пункт выдачи', postamat: 'Постамат', courier: 'Курьер до двери' };
   const STORE = 'ccr_delivery_v2';
-  const LEAFLET = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet';
 
   const st = {
     city: cfg.city, selected: null, tab: 'pickup', filter: 'all', cdek: [], ozon: [], ozonOff: '',
     draft: null, error: '', note: '', busy: false, address: '',
   };
-  let panel, dlg, ui, map, layer, loadSeq = 0, mapSeq = 0, pickSeq = 0, quoteTimer, lastCart = '', applying = false;
+  let panel, dlg, ui, map, pinLayout, loadSeq = 0, mapSeq = 0, pickSeq = 0, quoteTimer, lastCart = '', applying = false;
 
   // --- мелочи ---
   function h(tag, props, ...kids) {
@@ -273,40 +271,50 @@
     st.cdek = []; st.ozon = []; st.note = 'Загружаем пункты…'; draw();
     if (st.tab === 'courier') quoteCourier();
     try {
-      const [L, c, p] = await Promise.all([leaflet(), post('/api/city', { code: st.city.code }), post('/api/cdek/points', { city_code: st.city.code }).catch(() => null)]);
+      const [, c, p] = await Promise.all([ymapsReady(), post('/api/city', { code: st.city.code }), post('/api/cdek/points', { city_code: st.city.code }).catch(() => null)]);
       if (my !== loadSeq) return;
       st.cdek = p ? p.points : []; st.note = p ? '' : 'Пункты СДЭК сейчас не загрузились';
-      makeMap(L);
-      map.invalidateSize(); map.setView([c.lat, c.lon], 12, { animate: false });
+      makeMap();
+      map.container.fitToViewport(); map.setCenter([c.lat, c.lon], 12);
       draw(); loadMap();
     } catch (e) {
       if (my === loadSeq) { st.note = 'Не удалось загрузить карту. Закройте окно и откройте ещё раз.'; draw(); }
     }
   }
   let lib;
-  function leaflet() {
+  function ymapsReady() {
     lib = lib || new Promise((ok, no) => {
-      document.head.append(h('link', { rel: 'stylesheet', href: LEAFLET + '.css', integrity: 'sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H', crossorigin: 'anonymous' }));
-      document.head.append(h('script', { src: LEAFLET + '.js', integrity: 'sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH', crossorigin: 'anonymous', onload: () => ok(window.L), onerror: () => { lib = null; no(new Error('leaflet')); } }));
-    });
+      const ready = () => window.ymaps.ready(ok, no);
+      if (window.ymaps && window.ymaps.ready) return ready(); // карту уже загрузила Тильда
+      const box = document.querySelector('.t706');
+      const key = cfg.mapKey || (box && box.getAttribute('data-yandexmap-apikey')) || '';
+      document.head.append(h('script', {
+        src: 'https://api-maps.yandex.ru/2.1/?lang=ru_RU&apikey=' + encodeURIComponent(key), onload: ready, onerror: () => no(new Error('ymaps')),
+      }));
+    }).catch((e) => { lib = null; throw e; });
     return lib;
   }
-  function makeMap(L) {
+  function makeMap() {
     if (map) return;
-    map = L.map(ui.map, { zoomControl: false }).setView([59.94, 30.31], 12);
-    map.attributionControl.setPrefix(false);
-    L.control.zoom({ position: 'topright', zoomInTitle: 'Приблизить', zoomOutTitle: 'Отдалить' }).addTo(map);
-    L.tileLayer(cfg.tiles, { maxZoom: 19, attribution: cfg.credit }).addTo(map);
-    layer = L.layerGroup().addTo(map);
+    map = new window.ymaps.Map(ui.map, { center: [59.94, 30.31], zoom: 12, controls: ['zoomControl'] },
+      { yandexMapDisablePoiInteractivity: true, minZoom: 4 });
+    pinLayout = window.ymaps.templateLayoutFactory.createClass(
+      '<span class="ccrd-pin ccrd-pin_$[properties.service][if properties.on] ccrd-pin_on[endif]">$[properties.text]</span>');
     let t;
-    map.on('moveend', () => { drawPins(); clearTimeout(t); t = setTimeout(loadMap, 250); });
+    map.events.add('boundschange', () => { drawPins(); clearTimeout(t); t = setTimeout(loadMap, 250); });
+  }
+  const zoomTo = (lat, lon) => map.setCenter([lat, lon], Math.min(18, map.getZoom() + 2), { duration: 200 });
+  // Пиксели на экране для сетки меток: обычный меркатор, точности хватает.
+  function pixel(lat, lon, z) {
+    const k = 256 * 2 ** z, s = Math.sin((lat * Math.PI) / 180);
+    return { x: ((lon + 180) / 360) * k, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * k };
   }
   async function loadMap() {
     if (!map || st.tab !== 'pickup') return;
     if (st.filter === 'cdek' || st.ozonOff) { st.ozon = []; return drawPins(); }
-    const my = ++mapSeq, b = map.getBounds();
+    const my = ++mapSeq, [lo, hi] = map.getBounds();
     try {
-      const r = await post('/api/map', { zoom: map.getZoom(), viewport: { left_bottom: { lat: b.getSouth(), long: b.getWest() }, right_top: { lat: b.getNorth(), long: b.getEast() } } });
+      const r = await post('/api/map', { zoom: Math.round(map.getZoom()), viewport: { left_bottom: { lat: lo[0], long: lo[1] }, right_top: { lat: hi[0], long: hi[1] } } });
       if (my !== mapSeq) return;
       st.ozon = r.clusters;
       await checkOzon(my);
@@ -326,20 +334,25 @@
     }
   }
   function pin(service, lat, lon, text, on, click, title) {
-    window.L.marker([lat, lon], {
-      icon: window.L.divIcon({ className: '', iconSize: [0, 0], html: `<span class="ccrd-pin ccrd-pin_${service}${on ? ' ccrd-pin_on' : ''}">${text}</span>` }), title, zIndexOffset: on ? 1000 : 0,
-    }).on('click', click).addTo(layer);
+    const half = text.length * 4 + 12, up = service === 'ozon';
+    const mark = new window.ymaps.Placemark([lat, lon], { service, text, on: !!on, hintContent: title }, {
+      iconLayout: pinLayout, zIndex: on ? 1000 : 650,
+      iconShape: { type: 'Rectangle', coordinates: [[-half, up ? -28 : 0], [half, up ? 0 : 28]] },
+    });
+    mark.events.add('click', click);
+    map.geoObjects.add(mark);
   }
   function drawPins() {
-    if (!map || !layer) return;
-    layer.clearLayers();
+    if (!map || !pinLayout) return;
+    map.geoObjects.removeAll();
     if (st.tab !== 'pickup') return;
-    const d = st.draft, z = map.getZoom(), b = map.getBounds().pad(0.1);
+    const d = st.draft, z = Math.round(map.getZoom()), [lo, hi] = map.getBounds();
+    const inside = (p) => p.lat >= lo[0] && p.lat <= hi[0] && p.lon >= lo[1] && p.lon <= hi[1];
     // Соседние метки собираем по сетке экрана, иначе в большом городе они налезают друг на друга.
     const cells = (list, w, hgt) => {
       const m = new Map();
       for (const p of list) {
-        const xy = map.project([p.lat, p.lon], z), key = z >= 17 ? m.size : `${Math.floor(xy.x / w)}:${Math.floor(xy.y / hgt)}`;
+        const xy = pixel(p.lat, p.lon, z), key = z >= 17 ? m.size : `${Math.floor(xy.x / w)}:${Math.floor(xy.y / hgt)}`;
         if (!m.has(key)) m.set(key, []);
         m.get(key).push(p);
       }
@@ -347,14 +360,14 @@
     };
     const mid = (g, k) => g.reduce((a, x) => a + x[k], 0) / g.length;
     if (st.filter !== 'cdek') {
-      const cl = cells(st.ozon.filter((c) => b.contains([c.lat, c.lon])), 120, 90).map((g) => (g.length === 1 ? g[0] : {
+      const cl = cells(st.ozon.filter(inside), 120, 90).map((g) => (g.length === 1 ? g[0] : {
         lat: mid(g, 'lat'), lon: mid(g, 'lon'), ids: g.flatMap((x) => x.ids), count: g.reduce((a, x) => a + x.count, 0), same_building: false,
       }));
       for (const c of cl) {
         const one = c.count <= 1 || c.same_building;
         const on = d && d.service === 'ozon' && c.ids.includes(d.id);
         pin('ozon', c.lat, c.lon, one ? 'Ozon' : `Ozon ${c.count}`, on, async () => {
-          if (!one && z < 18) return map.setView([c.lat, c.lon], Math.min(18, z + 2));
+          if (!one && z < 18) return zoomTo(c.lat, c.lon);
           try {
             const p = (await post('/api/points', { ids: c.ids.slice(0, 50) })).points.find((x) => x.enabled);
             if (p) pick({ service: 'ozon', type: 'pickup', id: p.id, address: p.address.replace(/^Россия,\s*/, '').replace(st.city.name + ', ', ''), hours: p.hours });
@@ -364,12 +377,12 @@
       }
     }
     if (st.filter !== 'ozon') {
-      for (const g of cells(st.cdek.filter((p) => b.contains([p.lat, p.lon])), 120, 90)) {
+      for (const g of cells(st.cdek.filter(inside), 120, 90)) {
         const p = (d && g.find((x) => x.id === d.id)) || g[0], on = d && d.service === 'cdek' && p.id === d.id;
         const one = g.length === 1 || on;
         const lat = one ? p.lat : mid(g, 'lat'), lon = one ? p.lon : mid(g, 'lon');
         pin('cdek', lat, lon, one ? 'СДЭК' : `СДЭК ${g.length}`, on,
-          () => (one ? pick({ service: 'cdek', type: p.type, id: p.id, address: p.address, hours: p.hours }) : map.setView([lat, lon], Math.min(18, z + 2))),
+          () => (one ? pick({ service: 'cdek', type: p.type, id: p.id, address: p.address, hours: p.hours }) : zoomTo(lat, lon)),
           one ? `СДЭК, ${TYPES[p.type].toLowerCase()}: ${p.address}` : `СДЭК, пунктов: ${g.length}`);
       }
     }

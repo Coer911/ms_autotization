@@ -15,10 +15,7 @@ from pathlib import Path
 
 SITE = os.environ.get("STAND_SITE", "https://cultura-coffee.ru/")
 API = os.environ.get("STAND_API", "https://31d3-cb78-bfox.gw-1a.dockhost.net")
-CSP = "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.tildacdn.com https://neo.tildacdn.com https://cdn.jsdelivr.net; connect-src 'self' https://static.tildacdn.com; form-action 'none'; frame-src 'none'"
-# Подложка только для стенда: для магазина нужна карта с договором, например Яндекс.
-CONFIG = ('<script>window.ccrDelivery={tiles:"https://tile.openstreetmap.de/{z}/{x}/{y}.png",'
-          'credit:"© OpenStreetMap"}</script>')
+CSP = "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://static.tildacdn.com https://neo.tildacdn.com https://*.yandex.ru https://yastatic.net; connect-src 'self' https://static.tildacdn.com https://*.yandex.ru https://*.yandex.net; form-action 'none'; frame-src 'none'"
 RADIO = ('<label class="t-radio__control t-text"><input type="radio" name="DILIVERY VARIANT" value="{0} = {1}" '
          'class="t-radio t-radio_delivery js-tilda-rule" data-delivery-price="{1}"><div class="t-radio__indicator">'
          '</div>{0}</label>')
@@ -36,7 +33,7 @@ def page() -> bytes:
         raise RuntimeError("в странице не найдено поле доставки ST100")
     # Счётчики и чаты стенду не нужны и тормозят загрузку.
     html = re.sub(r'<script[^>]*\ssrc=["\'](?!https://(?:static|neo)\.tildacdn\.)[^"\']+["\'][^>]*>\s*</script>', "", html)
-    return html.replace("</body>", CONFIG + '<script src="/widget.js"></script></body>').encode()
+    return html.replace("</body>", '<script src="/widget.js"></script></body>').encode()
 
 
 class Handler(BaseHTTPRequestHandler):
