@@ -11,7 +11,7 @@ POST /api/city     {code}                               -> название и �
 POST /api/cdek/points  {city_code}                      -> пункты и постаматы СДЭК в городе
 POST /api/cdek/options {city_code, type: pickup|postamat|courier, point_id?, products:[{sku, quantity}], amount}
                                                         -> цена, срок и подписанный расчёт
-POST /api/verify   {quote, price}                       -> проверка подписи и цены перед заказом
+POST /api/verify   {quote, price, amount, products?}                       -> проверка подписи и цены перед заказом
 
 Заказы в Ozon и СДЭК не создаются. Ключи наружу не отдаются.
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import threading
 import time
 from collections import deque
@@ -32,7 +33,7 @@ from urllib.parse import parse_qs, urlparse
 from tilda_delivery.cdek import Cdek, CdekError
 from tilda_delivery.oauth import STATE_TTL, OAuthError, SellerOAuth
 from tilda_delivery.ozon import Item, OzonDelivery, OzonError, UnknownProduct, summarize
-from tilda_delivery.settings import Settings
+from tilda_delivery.settings import Settings, is_far
 from tilda_delivery.signing import BadQuote, sign, verify
 
 log = logging.getLogger("tilda_delivery")
@@ -247,7 +248,9 @@ class App:
             log.info("расчёт Ozon %s, покупателю %s", result["price"], self.settings.fixed_price)
             result["price"], result["currency"] = self.settings.fixed_price, "RUB"
         city_code = self._city_code(body["city_code"]) if body.get("city_code") is not None else None
-        result["free"] = self._free(self._amount(body), city_code)
+        amount = self._amount(body)
+        # Регион берём у самого пункта: карту можно сдвинуть далеко от выбранного города.
+        result["free"] = self._free_point(amount, point_id) if point_id else self._free(amount, city_code)
         if result["free"]:
             result["price"] = 0
         payload = {
@@ -270,7 +273,7 @@ class App:
 
     @staticmethod
     def _city_code(raw) -> int:
-        if isinstance(raw, bool) or not str(raw).isdigit() or not 0 < int(raw) < 10_000_000:
+        if isinstance(raw, bool) or not re.fullmatch(r"[0-9]{1,7}", str(raw)) or int(raw) == 0:
             raise ApiError(400, "Нужен код города")
         return int(raw)
 
@@ -332,6 +335,15 @@ class App:
             return False
         return region is not None and region not in self.settings.far_regions
 
+    def _free_point(self, amount: int, point_id: str) -> bool:
+        if not self.settings.free_from or amount < self.settings.free_from:
+            return False
+        try:
+            points = self.points({"ids": [point_id]})["points"]
+        except OzonError:
+            return False
+        return bool(points) and not is_far(points[0]["address"], self.settings.far_regions)
+
     def cdek_options(self, body: dict) -> dict:
         if not self.settings.signing_ready:
             raise ApiError(503, "Доставка СДЭК не настроена")
@@ -386,8 +398,8 @@ class App:
             return {"ok": False, "reason": "нет цены доставки"}
         if price != data["price"]:
             return {"ok": False, "reason": "цена не совпадает с расчётом"}
-        if data.get("free") and "amount" in body and self._amount(body) < self.settings.free_from:
-            return {"ok": False, "reason": "сумма заказа меньше порога бесплатной доставки"}
+        if data.get("free") and self._amount(body) < self.settings.free_from:
+            return {"ok": False, "reason": "сумма заказа не указана или меньше порога бесплатной доставки"}
         products = body.get("products")
         if products is not None:
             items = [[i.offer_id, i.quantity] for i in self._items(products)]

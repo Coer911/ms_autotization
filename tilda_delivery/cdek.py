@@ -124,7 +124,7 @@ class Cdek:
                     "hours": p.get("work_time") or "",
                     "lat": loc.get("latitude"),
                     "lon": loc.get("longitude"),
-                    "max_grams": int(float(p["weight_max"]) * 1000) if p.get("weight_max") else None,
+                    "max_grams": round(float(p["weight_max"]) * 1000) if p.get("weight_max") else None,
                 })
             try:
                 total = int(resp.headers.get("X-Total-Pages") or 1)
