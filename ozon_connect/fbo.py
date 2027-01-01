@@ -34,6 +34,7 @@ from ozon_connect.fbs_apply import (
     LEASE,
     MAPPING_MAX_AGE,
     SNAPSHOT_MAX_AGE,
+    LeaseLost,
     _client,
     _href_id,
     _parse,
@@ -326,6 +327,30 @@ async def _foreign(ms, entity: str, number: str, code: str, agent_id: str) -> li
         if not agent_id or not agent or agent == agent_id:
             found.append(row)
     return found
+
+
+class _Leased:
+    """Клиент МойСклад на одно отправление: перед каждой записью продлевает аренду или останавливает проход."""
+
+    def __init__(self, ms, store: Store, account_id: str, key: str, owner: str):
+        self._ms = ms
+        self._store = store
+        self._lease = (account_id, key, owner)
+
+    def __getattr__(self, name: str):
+        return getattr(self._ms, name)
+
+    def _renew(self) -> None:
+        if not self._store.renew_lease(*self._lease, _stamp(datetime.now(UTC) + LEASE)):
+            raise LeaseLost()
+
+    async def put(self, path: str, body: dict) -> dict:
+        self._renew()
+        return await self._ms.put(path, body)
+
+    async def post(self, path: str, body: dict, *, retry: bool = True) -> dict:
+        self._renew()
+        return await self._ms.post(path, body, retry=retry)
 
 
 async def _create(ms, entity: str, body: dict) -> dict:
@@ -668,7 +693,11 @@ async def apply_account(settings, store: Store, account, ms, now: str, alert=Non
                 out.append({"posting_number": number, "phase": "busy", "detail": "lease"})
                 continue
             try:
-                res = await apply_fbo(settings, account, posting, refs, lines, ms, writes, stale, states, staff)
+                leased = _Leased(ms, store, account.id, key, owner)
+                res = await apply_fbo(settings, account, posting, refs, lines, leased, writes, stale, states, staff)
+            except LeaseLost:
+                out.append({"posting_number": number, "phase": "busy", "detail": "lease_lost"})
+                continue
             except Exception as error:
                 code = error.code if isinstance(error, OzonError) else type(error).__name__
                 phase = "hold" if code == "NAME_TAKEN" else "failed"
