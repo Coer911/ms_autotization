@@ -281,6 +281,16 @@ class MoySklad:
                      wait: float = 60.0) -> bytes:
         """Печатная форма (documents/_print.md): 303 — файл готов, 202 — опрашиваем Location."""
         body = {"template": meta_of(template), "extension": extension}
+        return await self._print(type_, doc_id, body, wait)
+
+    async def export_set(self, type_: str, doc_id: str, templates: list[dict],
+                         wait: float = 60.0) -> bytes:
+        """Комплект в PDF, по одной копии (documents/_print.md). Только так можно печатать
+        шаблоном связанного документа: счёт покупателю на заказе, заказ на отгрузке."""
+        body = {"templates": [{"template": meta_of(t), "count": 1} for t in templates]}
+        return await self._print(type_, doc_id, body, wait)
+
+    async def _print(self, type_: str, doc_id: str, body: dict, wait: float) -> bytes:
         r = await self.request("POST", f"entity/{type_}/{doc_id}/export/", json=body)
         deadline = time.monotonic() + wait
         while r.status_code == 202:

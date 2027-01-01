@@ -15,6 +15,8 @@
   ask "<вопрос>"                            — спросить бота из терминала (нужен ANTHROPIC_API_KEY)
   route-sheet [--month 2026-11] [--state …|all] [--out файл.xlsx]
                                             — маршрутный лист за месяц по статусу, только чтение
+  print <тип> <номер> [--template "…"] [--telegram] [--out файл.pdf]
+                                            — PDF по шаблону; --telegram — в чат HUB_NOTIFY_CHAT
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .automations import Automation, ConfigError, build, call_wants, event_types
+from .channels import ChannelError, Channels
 from .entities import TYPES, from_api, resolve_type
 from .events import Event
 from .moysklad import FieldError, MoySklad, MoySkladError
@@ -66,6 +69,10 @@ def webhook_access_denied(exc: MoySkladError) -> bool:
 
 def client(s: Settings) -> MoySklad:
     return MoySklad(s.ms_token, s.ms_base, rps=s.ms_rps)
+
+
+def channels(s: Settings) -> Channels:
+    return Channels(s)
 
 
 async def find_one(ms: MoySklad, type_: str, ref: str):
@@ -398,6 +405,78 @@ async def cmd_route_sheet(s: Settings, month: str, state: str, out: str,
     return 0
 
 
+PRINT_DEFAULT = {"customerorder": "Счет покупателю лого + печать"}
+# Чьи шаблоны можно подставить при печати комплекта (documents/_print.md): тип → [(тип шаблонов,
+# только стандартные)]. Счёт заказа — шаблон invoiceout, поэтому он печатается комплектом.
+PRINT_RELATED = {
+    "customerorder": [("invoiceout", False), ("factureout", False), ("demand", True)],
+    "demand": [("invoiceout", False), ("customerorder", False), ("factureout", False)],
+}
+
+
+async def find_print_template(ms: MoySklad, type_: str, name: str) -> dict:
+    """Шаблон по точному имени, иначе по началу: сначала свои, потом связанных документов."""
+    rows = list(await ms.templates(type_))
+    for other, embedded_only in PRINT_RELATED.get(type_, []):
+        rows += [r for r in await ms.templates(other)
+                 if not embedded_only or r.get("meta", {}).get("type") == "embeddedtemplate"]
+    want = name.strip().lower()
+    for match in (lambda n: n == want, lambda n: n.startswith(want)):
+        for row in rows:
+            if match(row.get("name", "").strip().lower()):
+                return row
+    names = ", ".join(sorted({r.get("name", "") for r in rows}))
+    raise FieldError(f"нет шаблона печати «{name}» для {type_}. Есть: {names}")
+
+
+def _file_part(text: str) -> str:
+    return "".join("-" if c in '/\\:*?"<>|' else c for c in text).strip()
+
+
+async def cmd_print(s: Settings, kind: str, ref: str, template: str, telegram: bool,
+                    out: str) -> int:
+    from pathlib import Path
+
+    from .entities import PRINTABLE
+    type_ = resolve_type(kind).type
+    if type_ not in PRINTABLE:
+        bad(f"печать только для orders и shipments, не {kind}")
+        return 1
+    name = template or PRINT_DEFAULT.get(type_)
+    if not name:
+        bad(f"укажите --template (список: python -m hub templates {kind})")
+        return 1
+    if telegram and not s.dry_run and not (s.telegram_token and s.notify_chat):
+        bad("для --telegram нужны TELEGRAM_BOT_TOKEN и HUB_NOTIFY_CHAT")
+        return 1
+    async with client(s) as ms:
+        obj = await find_one(ms, type_, ref)
+        tpl = await find_print_template(ms, type_, name)
+        own = f"/entity/{type_}/metadata/" in tpl.get("meta", {}).get("href", "")
+        data = (await ms.export(type_, obj.id, tpl, "pdf") if own
+                else await ms.export_set(type_, obj.id, [tpl]))
+    tpl_name = tpl.get("name", name)
+    filename = f"{_file_part(tpl_name)} {_file_part(obj.name)}.pdf"
+    path = Path(out or filename)
+    path.write_bytes(data)
+    ok(f"{obj.label}, шаблон «{tpl_name}»: {path} ({len(data)} байт)")
+    if not telegram:
+        return 0
+    caption = obj.label
+    if hasattr(obj, "agent"):
+        caption += f" · {obj.agent.name} · {obj.sum_text} ₽"
+    ch = channels(s)
+    try:
+        await ch.telegram_document(s.notify_chat, filename, data, caption)
+    finally:
+        await ch.close()
+    if s.dry_run:
+        warn("HUB_DRY_RUN: в Telegram не отправлено, PDF только локально")
+    else:
+        ok("отправлено в Telegram, чат HUB_NOTIFY_CHAT")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m hub", description="Хаб автоматизаций МойСклад")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -432,6 +511,13 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--state", default="", help="статус заказа или all; по умолчанию из logistics_sheet")
     rs.add_argument("--out", default="", help="куда сохранить XLSX")
     rs.add_argument("--with-cancelled", action="store_true", help="при --state all не убирать отменённые")
+    pr = sub.add_parser("print", help="PDF документа по шаблону; --telegram — в чат логиста")
+    pr.add_argument("kind", help="orders | shipments")
+    pr.add_argument("ref", help="номер документа или id")
+    pr.add_argument("--template", default="",
+                    help="шаблон печати; для заказа по умолчанию «Счет покупателю лого + печать»")
+    pr.add_argument("--telegram", action="store_true", help="отправить PDF в HUB_NOTIFY_CHAT")
+    pr.add_argument("--out", default="", help="куда сохранить PDF")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -466,10 +552,11 @@ def main(argv: list[str] | None = None) -> int:
         "route-sheet": lambda: cmd_route_sheet(s, args.month, args.state, args.out,
                                                args.with_cancelled),
         "set-field": lambda: cmd_set(s, args.kind, args.ref, "field", [args.field, args.value]),
+        "print": lambda: cmd_print(s, args.kind, args.ref, args.template, args.telegram, args.out),
     }
     try:
         return asyncio.run(commands[args.cmd]())
-    except (ConfigError, FieldError, KeyError) as e:
+    except (ConfigError, FieldError, KeyError, ChannelError) as e:
         bad(str(e).strip("'\""))
     except MoySkladError as e:
         bad(str(e))
