@@ -20,11 +20,13 @@ RADIO = ('<label class="t-radio__control t-text"><input type="radio" name="DILIV
          'class="t-radio t-radio_delivery js-tilda-rule" data-delivery-price="{1}"><div class="t-radio__indicator">'
          '</div>{0}</label>')
 
+PHONE = b'<!doctype html><body style="margin:0"><iframe src="/" style="width:390px;height:740px;border:0"></iframe>'
+
 
 def page() -> bytes:
     req = urllib.request.Request(SITE, headers={"User-Agent": "Mozilla/5.0"})
     html = urllib.request.urlopen(req, timeout=20).read().decode()
-    rows = RADIO.format("Ozon", 200) + RADIO.format("СДЭК", 0)
+    rows = RADIO.format("Ozon", 200) + RADIO.format("СДЭК", 0) + RADIO.format("Самовывоз Курляндская 49", 0)
     # Поле доставки в том виде, в каком оно будет с обычными вариантами вместо служб Тильды.
     field = r'<div\s+class="t-radio__wrapper t-radio__wrapper-delivery".*?(?=<style>#rec\d+ \.t706 [^{]*#customdelivery)'
     plain = f'<div class="t-radio__wrapper t-radio__wrapper-delivery" data-delivery-variants-hook="y">{rows}</div>'
@@ -40,11 +42,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, status: int, body: bytes, kind: str) -> None:
+    def _send(self, status: int, body: bytes, kind: str, csp: str = CSP) -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", csp)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
@@ -53,6 +55,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/":
             self._send(200, page(), "text/html; charset=utf-8")
+        elif path == "/phone":  # та же страница в ширину телефона
+            self._send(200, PHONE, "text/html; charset=utf-8", "default-src 'self' 'unsafe-inline'")
         elif path == "/widget.js":
             self._send(200, Path(__file__).with_name("widget.js").read_bytes(), "text/javascript; charset=utf-8")
         else:

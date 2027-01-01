@@ -5,18 +5,19 @@
   'use strict';
   const cfg = Object.assign({
     api: '',
-    variants: { ozon: 'Ozon', cdek: 'СДЭК' },
+    variants: { ozon: 'Ozon', cdek: 'СДЭК', self: 'Самовывоз Курляндская 49' },
+    self: { city: 'Санкт-Петербург', address: 'Курляндская ул., 49' },
     freeFrom: 3000,
     city: { code: 137, name: 'Санкт-Петербург' },
     mapKey: '', // пусто: берём ключ Яндекс Карт из настроек корзины Тильды
   }, window.ccrDelivery);
-  const NAMES = { ozon: 'Ozon', cdek: 'СДЭК' };
-  const TYPES = { pickup: 'Пункт выдачи', postamat: 'Постамат', courier: 'Курьер до двери' };
+  const NAMES = { ozon: 'Ozon', cdek: 'СДЭК', self: 'Самовывоз' };
+  const TYPES = { pickup: 'Пункт выдачи', postamat: 'Постамат', courier: 'Курьер до двери', self: 'со склада' };
   const STORE = 'ccr_delivery_v2';
 
   const st = {
     city: cfg.city, selected: null, tab: 'pickup', filter: 'all', cdek: [], ozon: [], ozonOff: '',
-    draft: null, error: '', note: '', busy: false, address: '',
+    draft: null, error: '', note: '', busy: false, address: '', noMap: false, list: [], query: '',
   };
   let panel, dlg, ui, map, pinLayout, loadSeq = 0, mapSeq = 0, pickSeq = 0, quoteTimer, lastCart = '', applying = false;
 
@@ -65,15 +66,15 @@
   const signature = () => JSON.stringify([products(), amount()]);
   const norm = (s) => String(s || '').split('=')[0].trim().toLowerCase();
   const inputs = () => [...document.querySelectorAll('.t706 .t-radio__wrapper-delivery input.t-radio_delivery')];
+  const services = () => Object.keys(NAMES).filter(inputOf);
   const inputOf = (s) => inputs().find((i) => norm(i.value) === norm(cfg.variants[s]));
 
   function apply() {
     applying = true;
     try {
       const sel = st.selected && cartItems().length ? st.selected : null;
-      for (const s of ['ozon', 'cdek']) {
+      for (const s of services()) {
         const i = inputOf(s);
-        if (!i) continue;
         i.checked = !!sel && sel.service === s;
         if (i.checked) {
           i.setAttribute('data-delivery-price', sel.price);
@@ -89,12 +90,13 @@
       const d = JSON.parse(localStorage.getItem(STORE));
       if (!d || Date.now() - d.at > 7 * 864e5) return;
       if (d.city && d.city.code) st.city = d.city;
-      if (d.selected && d.selected.id != null && NAMES[d.selected.service]) st.selected = d.selected;
+      if (d.selected && d.selected.id != null && services().includes(d.selected.service)) st.selected = d.selected;
     } catch (e) { /* повреждённая запись */ }
   }
 
   // --- расчёт ---
   function ask(v) {
+    if (v.service === 'self') return Promise.resolve({ available: true, price: 0, quote: '' });
     const base = { products: products(), amount: amount(), city_code: v.cityCode };
     return v.service === 'ozon'
       ? post('/api/options', { ...base, point_id: v.id })
@@ -107,22 +109,28 @@
   };
   const why = (r) => WHY[r.reason] || 'Сюда этот заказ доставить нельзя';
 
+  // Прежний пересчёт больше не нужен: снимаем ожидание, иначе кнопка заказа останется выключенной.
+  function settle() {
+    clearTimeout(quoteTimer);
+    if (!st.busy) return;
+    st.busy = false;
+    if (window.tcart__unblockSubmitButton) window.tcart__unblockSubmitButton();
+  }
   function onCartChange() {
     const sig = signature();
     if (sig === lastCart) return;
     lastCart = sig;
     st.ozonOff = '';
+    settle();
     if (!st.selected || !cartItems().length) return;
     st.busy = true;
     if (window.tcart__blockSubmitButton) window.tcart__blockSubmitButton();
-    clearTimeout(quoteTimer);
     quoteTimer = setTimeout(async () => {
       const cur = st.selected;
       let res = null, failed = false;
       try { res = await ask(cur); } catch (e) { failed = true; }
       if (sig !== lastCart || cur !== st.selected) return;
-      st.busy = false;
-      if (window.tcart__unblockSubmitButton) window.tcart__unblockSubmitButton();
+      settle();
       if (res && res.available) { st.selected = { ...cur, price: res.price, days: dates(res), quote: res.quote }; st.error = ''; }
       else { st.selected = null; st.error = failed ? 'Не удалось пересчитать доставку. Выберите её ещё раз.' : why(res) + '. Выберите другой вариант.'; }
       save(); drawPanel(); apply();
@@ -131,6 +139,11 @@
   }
 
   // --- блок в корзине ---
+  const full = (s) => [s.city, s.address].filter(Boolean).join(', ');
+  function chooseSelf() {
+    st.selected = { service: 'self', type: 'self', id: 'self', city: cfg.self.city, address: cfg.self.address, hours: '', days: '', price: 0, quote: '' };
+    settle(); st.error = ''; lastCart = signature(); save(); drawPanel(); apply();
+  }
   function drawPanel() {
     if (!panel) return;
     const s = st.selected;
@@ -141,27 +154,28 @@
       kids.push(h('div', { class: 'ccrd-card' },
         h('div', { class: 'ccrd-row' }, h('span', {}, badge(s.service), ' ', h('span', { class: 'ccrd-mut' }, TYPES[s.type])),
           h('b', {}, st.busy ? 'Считаем…' : rub(s.price))),
-        h('div', { class: 'ccrd-addr' }, `${s.city}, ${s.address}`),
+        h('div', { class: 'ccrd-addr' }, full(s)),
         h('div', { class: 'ccrd-mut' }, [s.hours, s.days].filter(Boolean).join(' · ')),
-        h('button', { type: 'button', class: 'ccrd-link', onclick: () => open(s.type === 'courier' ? 'courier' : 'pickup') }, 'Изменить')));
+        h('button', { type: 'button', class: 'ccrd-link', onclick: () => { if (s.service === 'self') { st.selected = null; save(); drawPanel(); apply(); } else open(s.type === 'courier' ? 'courier' : 'pickup'); } }, 'Изменить')));
       for (const [k, v] of Object.entries({
         delivery_service: NAMES[s.service], delivery_type: TYPES[s.type], delivery_city: s.city, delivery_address: s.address,
-        delivery_point_id: s.type === 'courier' ? '' : s.id, delivery_days: s.days, delivery_price: String(s.price), delivery_quote: s.quote,
+        delivery_point_id: ['courier', 'self'].includes(s.type) ? '' : s.id, delivery_days: s.days, delivery_price: String(s.price), delivery_quote: s.quote,
       })) if (v) kids.push(h('input', { type: 'hidden', name: k, value: v }));
     } else {
       kids.push(h('button', { type: 'button', class: 'ccrd-btn', onclick: () => open('pickup') }, 'Выбрать пункт на карте'),
         h('div', { class: 'ccrd-row ccrd-small' }, h('span', { class: 'ccrd-mut' }, 'Ozon и СДЭК'),
           h('button', { type: 'button', class: 'ccrd-link', onclick: () => open('courier') }, 'Курьером до двери')));
+      if (inputOf('self')) kids.push(h('button', { type: 'button', class: 'ccrd-link', onclick: chooseSelf }, `Заберу сам: ${cfg.self.address}, бесплатно`));
     }
-    if (cfg.freeFrom && left > 0 && cartItems().length) kids.push(h('div', { class: 'ccrd-mut ccrd-small' }, `До бесплатной доставки ${rub(left)}, кроме дальних регионов`));
+    if (cfg.freeFrom && left > 0 && cartItems().length && !(s && s.service === 'self')) kids.push(h('div', { class: 'ccrd-mut ccrd-small' }, `До бесплатной доставки ${rub(left)}, кроме дальних регионов`));
     panel.replaceChildren(...kids);
   }
 
   // --- окно ---
   function open(tab) {
     if (!dlg) build();
-    st.tab = tab; st.error = ''; st.draft = null; st.note = '';
-    if (st.selected) st.city = { code: st.selected.cityCode, name: st.selected.city };
+    st.tab = tab; st.error = ''; st.note = ''; dropDraft();
+    if (st.selected && st.selected.cityCode) st.city = { code: st.selected.cityCode, name: st.selected.cityName || st.selected.city };
     ui.city.value = st.city.name;
     dlg.showModal();
     draw(); loadCity();
@@ -172,9 +186,9 @@
       cities: h('ul', { class: 'ccrd-cities', id: 'ccrd-cities', role: 'listbox', hidden: true }),
       tabs: h('div', { class: 'ccrd-seg' }), filters: h('div', { class: 'ccrd-seg' }),
       map: h('div', { class: 'ccrd-map' }), side: h('div', { class: 'ccrd-side', 'aria-live': 'polite' }),
-      courier: h('div', { class: 'ccrd-courier' }), note: h('div', { class: 'ccrd-note', role: 'status' }),
+      courier: h('div', { class: 'ccrd-courier' }), note: h('div', { class: 'ccrd-note', role: 'status' }), list: h('div', { class: 'ccrd-list' }),
     };
-    ui.body = h('div', { class: 'ccrd-body' }, h('div', { class: 'ccrd-view' }, ui.map, ui.note), ui.courier, ui.side);
+    ui.body = h('div', { class: 'ccrd-body' }, h('div', { class: 'ccrd-view' }, ui.map, ui.list, ui.note), ui.courier, ui.side);
     dlg = h('dialog', { class: 'ccrd', 'aria-label': 'Доставка' },
       h('div', { class: 'ccrd-head' },
         h('div', { class: 'ccrd-row' }, h('h2', {}, 'Доставка'), h('button', { type: 'button', class: 'ccrd-x', 'aria-label': 'Закрыть', onclick: () => dlg.close() }, '×')),
@@ -188,7 +202,7 @@
     let t, seq = 0;
     const hide = () => { ui.cities.hidden = true; ui.city.setAttribute('aria-expanded', 'false'); };
     const choose = async (c) => {
-      hide(); ui.city.value = c.name; st.city = { code: c.code, name: c.name.split(',')[0] }; st.draft = null; st.address = ''; save(); loadCity();
+      hide(); ui.city.value = c.name; st.city = { code: c.code, name: c.name.split(',')[0] }; dropDraft(); st.address = ''; save(); loadCity();
     };
     ui.city.addEventListener('focus', () => ui.city.select());
     ui.city.addEventListener('input', () => {
@@ -209,12 +223,13 @@
       if (e.key === 'Escape' && !ui.cities.hidden) { e.preventDefault(); hide(); }
     });
   }
+  const dropDraft = () => { pickSeq++; st.draft = null; };
   const chip = (text, on, fn) => h('button', { type: 'button', class: 'ccrd-chip', 'aria-pressed': String(on), onclick: fn }, text);
 
   function draw() {
     const cour = st.tab === 'courier';
-    ui.tabs.replaceChildren(chip('Пункт выдачи', !cour, () => { st.tab = 'pickup'; st.draft = null; draw(); loadMap(); }),
-      chip('Курьер', cour, () => { st.tab = 'courier'; st.draft = null; draw(); quoteCourier(); }));
+    ui.tabs.replaceChildren(chip('Пункт выдачи', !cour, () => { st.tab = 'pickup'; dropDraft(); draw(); loadMap(); }),
+      chip('Курьер', cour, () => { st.tab = 'courier'; dropDraft(); draw(); quoteCourier(); }));
     ui.filters.replaceChildren(...['all', 'ozon', 'cdek'].map((f) => chip(f === 'all' ? 'Все' : NAMES[f], st.filter === f, () => { st.filter = f; draw(); loadMap(); })));
     ui.filters.style.display = cour ? 'none' : '';
     ui.body.firstChild.style.display = cour ? 'none' : '';
@@ -222,11 +237,12 @@
     const note = st.note || (st.filter !== 'cdek' ? st.ozonOff : '');
     ui.note.textContent = note; ui.note.style.display = note ? '' : 'none';
     if (cour) drawCourier(); else drawSide();
-    drawPins();
+    ui.list.style.display = st.noMap ? '' : 'none';
+    drawPins(); drawList();
   }
   function drawSide() {
     const d = st.draft;
-    if (!d) return ui.side.replaceChildren(h('div', { class: 'ccrd-mut' }, 'Нажмите на пункт на карте. Покажем адрес, срок и цену.'));
+    if (!d) return ui.side.replaceChildren(h('div', { class: 'ccrd-mut' }, st.noMap ? 'Нажмите на пункт в списке. Покажем срок и цену.' : 'Нажмите на пункт на карте. Покажем адрес, срок и цену.'));
     ui.side.replaceChildren(
       h('div', {}, badge(d.service), ' ', h('span', { class: 'ccrd-mut' }, TYPES[d.type])),
       h('div', { class: 'ccrd-addr' }, d.address), h('div', { class: 'ccrd-mut' }, d.hours),
@@ -239,6 +255,8 @@
     const err = h('div', { class: 'ccrd-err', role: 'alert' });
     const inp = h('input', { class: 'ccrd-in', type: 'text', maxlength: '200', autocomplete: 'street-address', placeholder: 'Улица, дом, квартира', 'aria-label': 'Адрес', oninput: () => { st.address = inp.value; err.textContent = ''; } });
     inp.value = st.address;
+    const old = ui.addr, caret = old && document.activeElement === old ? old.selectionStart : null;
+    ui.addr = inp;
     ui.courier.replaceChildren(h('form', {
       novalidate: true, onsubmit: (e) => {
         e.preventDefault();
@@ -249,42 +267,47 @@
     }, h('div', {}, badge('cdek'), ' ', h('span', { class: 'ccrd-mut' }, 'Курьер до двери')), h('label', {}, `Адрес в городе ${st.city.name}`), inp, err,
     d && d.error ? h('div', { class: 'ccrd-err', role: 'alert' }, d.error) : h('div', { class: 'ccrd-row ccrd-sum' }, h('span', {}, d && d.quote ? d.days : 'Считаем цену и срок…'), h('b', {}, d && d.quote ? rub(d.price) : '')),
     h('button', { type: 'submit', class: 'ccrd-btn', disabled: !(d && d.quote) }, 'Доставить по этому адресу')));
+    if (caret !== null) { inp.focus(); inp.setSelectionRange(caret, caret); } // перерисовка не должна сбивать ввод
   }
   function confirm(d) {
-    st.selected = { service: d.service, type: d.type, id: d.id, city: st.city.name, cityCode: st.city.code, address: d.address, hours: d.hours, days: d.days, price: d.price, quote: d.quote };
-    st.error = ''; lastCart = signature(); save(); drawPanel(); apply(); dlg.close();
+    st.selected = { service: d.service, type: d.type, id: d.id, city: d.city == null ? st.city.name : d.city, cityName: st.city.name, cityCode: st.city.code, address: d.address, hours: d.hours, days: d.days, price: d.price, quote: d.quote };
+    settle(); st.error = ''; lastCart = signature(); save(); drawPanel(); apply(); dlg.close();
   }
   async function pick(p) {
     const my = ++pickSeq;
-    st.draft = { ...p, error: '', quote: '' }; draw();
+    const d = st.draft = { ...p, error: '', quote: '' };
+    st.note = ''; draw();
     let res;
     try { res = await ask({ ...p, cityCode: st.city.code }); } catch (e) { res = { error: e.status === 422 ? 'У товара в корзине нет артикула. Позвоните нам, поможем оформить.' : 'Не удалось посчитать доставку. Нажмите на пункт ещё раз.' }; }
     if (my !== pickSeq) return;
-    if (res.available) Object.assign(st.draft, { price: res.price, days: dates(res), quote: res.quote });
-    else st.draft.error = res.error || why(res);
+    if (res.available) Object.assign(d, { price: res.price, days: dates(res), quote: res.quote });
+    else d.error = res.error || why(res);
     draw();
   }
   const quoteCourier = () => pick({ service: 'cdek', type: 'courier', id: 'courier', address: '', hours: '' });
 
   async function loadCity() {
     const my = ++loadSeq;
-    st.cdek = []; st.ozon = []; st.note = 'Загружаем пункты…'; draw();
+    st.cdek = []; st.ozon = []; st.list = []; st.ozonOff = ''; checked = ''; st.note = 'Загружаем пункты…'; draw();
     if (st.tab === 'courier') quoteCourier();
     try {
-      const [, c, p] = await Promise.all([ymapsReady(), post('/api/city', { code: st.city.code }), post('/api/cdek/points', { city_code: st.city.code }).catch(() => null)]);
+      const [maps, c, p] = await Promise.all([ymapsReady().then(() => true, () => false), post('/api/city', { code: st.city.code }), post('/api/cdek/points', { city_code: st.city.code }).catch(() => null)]);
       if (my !== loadSeq) return;
       st.cdek = p ? p.points : []; st.note = p ? '' : 'Пункты СДЭК сейчас не загрузились';
+      st.noMap = !maps;
+      if (!maps) { draw(); return loadList(c, my); }
       makeMap();
       map.container.fitToViewport(); map.setCenter([c.lat, c.lon], 12);
       draw(); loadMap();
     } catch (e) {
-      if (my === loadSeq) { st.note = 'Не удалось загрузить карту. Закройте окно и откройте ещё раз.'; draw(); }
+      if (my === loadSeq) { st.note = 'Не удалось загрузить пункты. Закройте окно и откройте ещё раз.'; draw(); }
     }
   }
   let lib;
   function ymapsReady() {
     lib = lib || new Promise((ok, no) => {
-      const ready = () => window.ymaps.ready(ok, no);
+      const timer = setTimeout(() => no(new Error('ymaps timeout')), 12000);
+      const ready = () => window.ymaps.ready(() => { clearTimeout(timer); ok(); }, no);
       if (window.ymaps && window.ymaps.ready) return ready(); // карту уже загрузила Тильда
       const box = document.querySelector('.t706');
       const key = cfg.mapKey || (box && box.getAttribute('data-yandexmap-apikey')) || '';
@@ -301,7 +324,9 @@
     pinLayout = window.ymaps.templateLayoutFactory.createClass(
       '<span class="ccrd-pin ccrd-pin_$[properties.service][if properties.on] ccrd-pin_on[endif]">$[properties.text]</span>');
     let t;
-    map.events.add('boundschange', () => { drawPins(); clearTimeout(t); t = setTimeout(loadMap, 250); });
+    map.events.add('boundschange', () => { clearTimeout(t); t = setTimeout(() => { drawPins(); loadMap(); }, 200); });
+    // Вкладка «Курьер» и панель пункта на телефоне меняют размер карты.
+    new ResizeObserver(() => { if (ui.map.offsetWidth) map.container.fitToViewport(); }).observe(ui.map);
   }
   const zoomTo = (lat, lon) => map.setCenter([lat, lon], Math.min(18, map.getZoom() + 2), { duration: 200 });
   // Пиксели на экране для сетки меток: обычный меркатор, точности хватает.
@@ -318,20 +343,57 @@
       if (my !== mapSeq) return;
       st.ozon = r.clusters;
       await checkOzon(my);
-    } catch (e) { if (my === mapSeq) st.ozon = []; }
+      if (my === mapSeq && st.note === OZON_DOWN) st.note = '';
+    } catch (e) { if (my === mapSeq) { st.ozon = []; st.note = OZON_DOWN; } }
     if (my === mapSeq) draw();
   }
+  const OZON_DOWN = 'Пункты Ozon сейчас не загрузились';
   let checked = '';
   async function checkOzon(my) {
     // Один пробный расчёт на состав корзины и город: если Ozon не везёт товары, его пункты не показываем.
     const key = signature() + st.city.code, first = st.ozon.find((c) => c.ids.length);
     if (!first || checked === key) return;
     const r = await ask({ service: 'ozon', type: 'pickup', id: first.ids[0], cityCode: st.city.code });
-    if (my !== mapSeq) return;
+    if (my !== mapSeq || key !== signature() + st.city.code) return;
     checked = key;
     if (!r.available && ['UNKNOWN_PRODUCT', 'OUT_OF_STOCK', 'BANNED', 'BANNED_FOR_AREA'].includes(r.reason)) {
       st.ozonOff = 'Ozon не везёт часть товаров из корзины. Доступен СДЭК.'; st.ozon = [];
     }
+  }
+  const cdekPoint = (p) => ({ service: 'cdek', type: p.type, id: p.id, address: p.address, hours: p.hours });
+  // Пункт может стоять не в том городе, который искали: город берём у самого пункта.
+  function ozonPoint(p) {
+    const a = p.address.replace(/^Россия,\s*/, ''), i = p.city ? a.indexOf(p.city + ', ') : -1;
+    return { service: 'ozon', type: 'pickup', id: p.id, city: i < 0 ? '' : p.city, address: i < 0 ? a : a.slice(i + p.city.length + 2), hours: p.hours };
+  }
+
+  // --- запасной вариант без карты ---
+  async function loadList(c, my) {
+    st.list = st.cdek.map(cdekPoint); draw();
+    try {
+      const r = await post('/api/map', { zoom: 12, viewport: { left_bottom: { lat: c.lat - 0.1, long: c.lon - 0.2 }, right_top: { lat: c.lat + 0.1, long: c.lon + 0.2 } } });
+      const far = (x) => (x.lat - c.lat) ** 2 + ((x.lon - c.lon) / 2) ** 2;
+      st.ozon = r.clusters.sort((a, b) => far(a) - far(b));
+      const mapNow = ++mapSeq;
+      await checkOzon(mapNow);
+      const ids = st.ozon.flatMap((x) => x.ids).slice(0, 150);
+      for (let i = 0; i < ids.length && my === loadSeq; i += 50) {
+        const pts = (await post('/api/points', { ids: ids.slice(i, i + 50) })).points.filter((p) => p.enabled).map(ozonPoint);
+        if (my === loadSeq) { st.list = st.list.concat(pts); draw(); }
+      }
+    } catch (e) { if (my === loadSeq) { st.note = OZON_DOWN; draw(); } }
+  }
+  function drawList() {
+    if (!st.noMap || st.tab !== 'pickup') return;
+    if (!ui.query) {
+      ui.query = h('input', { class: 'ccrd-in', type: 'search', placeholder: 'Улица', 'aria-label': 'Улица', oninput: () => { st.query = ui.query.value; drawList(); } });
+      ui.rows = h('ul', { class: 'ccrd-rows' });
+      ui.list.append(h('div', { class: 'ccrd-mut ccrd-small' }, 'Карта сейчас недоступна. Выберите пункт из списка.'), ui.query, ui.rows);
+    }
+    const q = st.query.trim().toLowerCase();
+    const found = st.list.filter((p) => (st.filter === 'all' || p.service === st.filter) && (!q || p.address.toLowerCase().includes(q)));
+    ui.rows.replaceChildren(...found.slice(0, 100).map((p) => h('li', {}, h('button', { type: 'button', onclick: () => pick(p) }, badge(p.service), ' ', p.address))),
+      ...(found.length ? [] : [h('li', { class: 'ccrd-mut' }, st.note ? '' : 'Ничего не нашли')]));
   }
   function pin(service, lat, lon, text, on, click, title) {
     const half = text.length * 4 + 12, up = service === 'ozon';
@@ -368,21 +430,23 @@
         const on = d && d.service === 'ozon' && c.ids.includes(d.id);
         pin('ozon', c.lat, c.lon, one ? 'Ozon' : `Ozon ${c.count}`, on, async () => {
           if (!one && z < 18) return zoomTo(c.lat, c.lon);
+          const my = ++pickSeq;
           try {
             const p = (await post('/api/points', { ids: c.ids.slice(0, 50) })).points.find((x) => x.enabled);
-            if (p) pick({ service: 'ozon', type: 'pickup', id: p.id, address: p.address.replace(/^Россия,\s*/, '').replace(st.city.name + ', ', ''), hours: p.hours });
+            if (my !== pickSeq) return;
+            if (p) pick(ozonPoint(p));
             else { st.note = 'Этот пункт сейчас не принимает заказы'; draw(); }
-          } catch (e) { st.note = 'Не удалось загрузить пункт, нажмите ещё раз'; draw(); }
+          } catch (e) { if (my === pickSeq) { st.note = 'Не удалось загрузить пункт, нажмите ещё раз'; draw(); } }
         }, one ? 'Ozon, пункт выдачи' : `Ozon, пунктов: ${c.count}`);
       }
     }
     if (st.filter !== 'ozon') {
       for (const g of cells(st.cdek.filter(inside), 120, 90)) {
-        const p = (d && g.find((x) => x.id === d.id)) || g[0], on = d && d.service === 'cdek' && p.id === d.id;
-        const one = g.length === 1 || on;
+        const p = g[0], on = d && d.service === 'cdek' && g.some((x) => x.id === d.id);
+        const one = g.length === 1;
         const lat = one ? p.lat : mid(g, 'lat'), lon = one ? p.lon : mid(g, 'lon');
         pin('cdek', lat, lon, one ? 'СДЭК' : `СДЭК ${g.length}`, on,
-          () => (one ? pick({ service: 'cdek', type: p.type, id: p.id, address: p.address, hours: p.hours }) : zoomTo(lat, lon)),
+          () => (one ? pick(cdekPoint(p)) : zoomTo(lat, lon)),
           one ? `СДЭК, ${TYPES[p.type].toLowerCase()}: ${p.address}` : `СДЭК, пунктов: ${g.length}`);
       }
     }
@@ -407,6 +471,7 @@
 .ccrd-seg{display:flex;gap:4px;padding:4px;background:#f3f3f1;border-radius:10px}.ccrd .ccrd-chip{min-height:36px;padding:0 14px;border-radius:7px}.ccrd .ccrd-chip[aria-pressed=true]{background:#fff;box-shadow:0 1px 3px #0003;font-weight:600}
 .ccrd-body{flex:1;min-height:0;display:flex}.ccrd-view{position:relative;flex:1;min-width:0}.ccrd-map{position:absolute;inset:0;z-index:0}
 .ccrd-note{position:absolute;z-index:1;left:12px;right:64px;top:12px;padding:10px 14px;border-radius:10px;background:#fff;box-shadow:0 2px 10px #0003;font-size:14px}
+.ccrd-list{position:absolute;inset:0;z-index:0;display:flex;flex-direction:column;gap:8px;padding:16px;background:#fff}.ccrd-rows{flex:1;min-height:0;overflow:auto;margin:0;padding:0;list-style:none}.ccrd-rows li{padding:0}.ccrd .ccrd-rows button{width:100%;padding:12px 4px;text-align:left;border-bottom:1px solid var(--line)}
 .ccrd-side{width:300px;padding:20px;border-left:1px solid var(--line);overflow:auto}.ccrd-side:empty{display:none}.ccrd-sum{margin:16px 0}.ccrd-courier{flex:1;padding:24px 20px}.ccrd-courier form{max-width:460px;margin:auto}.ccrd-courier label{display:block;margin:16px 0 6px}
 .ccrd-pin{position:absolute;transform:translate(-50%,-50%);padding:5px 9px;border-radius:14px;border:2px solid #fff;color:#fff;font:700 12px/1.2 Arial,sans-serif;white-space:nowrap;box-shadow:0 1px 5px #0006}.ccrd-pin_ozon{background:var(--oz);transform:translate(-50%,-100%)}.ccrd-pin_cdek{background:var(--cd);transform:translate(-50%,0)}.ccrd-pin_on{background:#000}
 @media(max-width:700px){.ccrd{width:100vw;height:100dvh;border-radius:0}.ccrd-head{padding:8px 14px 12px}.ccrd-body{flex-direction:column}.ccrd-side{width:auto;border-left:0;border-top:1px solid var(--line);padding:14px}.ccrd-sum{margin:8px 0}}`;
@@ -425,7 +490,7 @@
     const ref = document.querySelector('.t706 .t-name, .t706__cartwin-heading');
     if (ref) panel.style.fontFamily = getComputedStyle(ref).fontFamily;
     wrap.before(panel);
-    for (const s of ['ozon', 'cdek']) {
+    for (const s of services()) {
       const i = inputOf(s), box = i.closest('label') || i;
       i.tabIndex = -1; box.classList.add('ccrd-native'); box.setAttribute('aria-hidden', 'true');
     }
@@ -436,8 +501,8 @@
         const done = process.apply(this, arguments), s = st.selected;
         if (done && s && window.tcart.delivery) {
           Object.assign(window.tcart.delivery, s.type === 'courier'
-            ? { city: s.city, onelineaddress: `${s.city}, ${s.address}` }
-            : { city: s.city, 'pickup-id': s.id, 'pickup-name': `${NAMES[s.service]}, пункт ${s.id}`, 'pickup-address': `${s.city}, ${s.address}` });
+            ? { city: s.city, onelineaddress: full(s) }
+            : { city: s.city || s.cityName, 'pickup-id': s.id, 'pickup-name': s.service === 'self' ? cfg.variants.self : `${NAMES[s.service]}, пункт ${s.id}`, 'pickup-address': full(s) });
         }
         return done;
       };
@@ -451,13 +516,21 @@
         if (!applying) {
           try {
             const want = st.selected && cartItems().length ? inputOf(st.selected.service) : null;
-            if (['ozon', 'cdek'].some((s) => inputOf(s).checked !== (inputOf(s) === want))) apply();
+            if (services().some((s) => inputOf(s).checked !== (inputOf(s) === want))) apply();
             onCartChange(); drawPanel();
           } catch (e) { console.error('[ccr-delivery]', e); }
         }
         return r;
       };
     }
+    // Поле доставки в ST100 необязательное: без проверки заказ ушёл бы без способа доставки.
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest || !e.target.closest('.t706 .t-form__submit button, .t706 .t-form__submit .t-submit')) return;
+      if (!cartItems().length || (st.selected && !st.busy)) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!st.selected) { st.error = 'Выберите, как доставить заказ'; drawPanel(); }
+      panel.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }, true);
     drawPanel();
     if (window.tcart && cartItems().length) { apply(); onCartChange(); }
     return true;

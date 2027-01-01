@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from tilda_delivery.ozon import OzonDelivery, OzonError, summarize
-from tilda_delivery.server import App, RateLimiter, make_server
+from tilda_delivery.server import App, Cache, RateLimiter, make_server
 from tilda_delivery.settings import Settings, SettingsError, load
 from tilda_delivery.signing import BadQuote, sign, verify
 
@@ -31,6 +31,8 @@ def checkout_ok(amount="111.20", reason="UNSPECIFIED"):
 
 
 class FakeOzon:
+    address = "Россия, Санкт-Петербург, Невский проспект, 71"
+
     def __init__(self):
         self.calls: list[tuple[str, dict, str]] = []
         self.checkout = checkout_ok()
@@ -50,7 +52,7 @@ class FakeOzon:
                              "right_top": {"lat": 59.95, "long": 30.4}}}]})
         if path == "/v1/delivery/point/info":
             return httpx.Response(200, json={"points": [{"enabled": True, "delivery_method": {
-                "map_point_id": int(i), "address": "Невский проспект, 71", "name": "ПВЗ",
+                "map_point_id": int(i), "address": self.address, "name": "ПВЗ",
                 "address_details": {"city": "Санкт-Петербург"},
                 "coordinates": {"lat": 59.93, "long": 30.35}, "delivery_type": {"id": 1, "name": "ПВЗ"},
                 "storage_period": 7,
@@ -515,11 +517,36 @@ def test_free_delivery_threshold_and_far_regions(cdek, fake):
     for price, full in ((cdek_price, 245), (ozon_price, 200)):
         assert price(137, 2999)["price"] == full
         assert price(137, 3000)["price"] == 0 and price(137, 3000)["free"]
-        assert price(270, 9000)["price"] == full  # Новосибирск: дальний регион
         quote = price(137, 3000)["quote"]
         assert app.verify({"quote": quote, "price": 0, "amount": 3000})["ok"]
         assert not app.verify({"quote": quote, "price": 0, "amount": 500})["ok"]
         assert not app.verify({"quote": quote, "price": 0})["ok"]  # сумму не передали
+    assert cdek_price(270, 9000)["price"] == 245  # Новосибирск: дальний регион
+
+    # Ozon: решает регион самого пункта, а не город, который искал покупатель.
+    fake.address = "Россия, Приморский Край, Владивосток, Четвёртая улица, 6д"
+    app.cache = Cache()
+    assert ozon_price(137, 9000)["price"] == 200
+    fake.address = "Россия, Московская Область, Котельники, 30"
+    app.cache = Cache()
+    assert ozon_price(270, 9000)["price"] == 0
+
+
+@pytest.mark.parametrize("region,far", [
+    ("Санкт-Петербург", False), ("Москва", False), ("Костромская Область", False), ("Свердловская", False),
+    ("Мурманская Область", False), ("Ханты-Мансийский Автономный округ - Югра", False), ("Томская Область", True),
+    ("Омская Область", True), ("Новосибирская", True), ("Ямало-Ненецкий", True), ("Республика Саха (Якутия)", True),
+    ("Ненецкий Автономный округ", True), ("Республика Алтай", True), ("Алтайский Край", True), ("Сахалинская", True),
+])
+def test_far_region_by_address(region, far):
+    from tilda_delivery.settings import FAR_REGIONS, REGION_NAMES, is_far
+    assert REGION_NAMES.keys() == FAR_REGIONS
+    assert is_far(f"Россия, {region}, Город, улица, 1", FAR_REGIONS) is far
+
+
+def test_far_region_unclear_address_is_paid():
+    from tilda_delivery.settings import FAR_REGIONS, is_far
+    assert is_far("", FAR_REGIONS) and is_far("Казахстан, Астана, улица, 1", FAR_REGIONS)
 
 
 def test_cdek_global_limit(cdek):

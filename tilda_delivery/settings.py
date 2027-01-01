@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 # Коды регионов СДЭК без бесплатной доставки: Сибирь, Дальний Восток, Ямал и Ненецкий АО.
@@ -12,6 +13,23 @@ FAR_REGIONS = frozenset({
     10, 12, 14, 18, 20, 49, 55, 56, 59, 76, 83,
     6, 77,
 })
+# Названия тех же регионов (регулярные выражения): в адресе пункта Ozon кода региона нет.
+REGION_NAMES = {
+    2: r"алтайск", 25: r"алтай\b", 12: r"бурят", 75: r"т[ыу]ва\b", 74: r"хакас", 13: r"красноярск",
+    4: r"иркутск", 54: r"кемеровск", 23: r"новосибирск", 15: r"омск", 53: r"томск", 10: r"саха\b",
+    49: r"забайкальск", 55: r"камчатск", 18: r"приморск", 14: r"хабаровск", 56: r"амурск", 59: r"магаданск",
+    20: r"сахалинск", 76: r"еврейск", 83: r"чукотск", 6: r"ямало", 77: r"(?<!ямало-)ненецк",
+}
+
+
+def is_far(address: str, regions: frozenset[int]) -> bool:
+    """Дальний ли регион у адреса «Россия, Приморский Край, Владивосток, ...». Непонятный адрес: да."""
+    parts = [p.strip().lower() for p in address.split(",")]
+    if len(parts) < 3 or parts[0] != "россия":
+        return True
+    return any(re.search(r"\b" + REGION_NAMES[code], parts[1]) for code in regions)
+
+
 DEFAULT_ORIGINS = ("https://cultura-coffee.ru", "https://www.cultura-coffee.ru")
 
 
@@ -140,6 +158,8 @@ def load(env: dict | None = None) -> Settings:
     far_raw = env.get("TILDA_DELIVERY_FAR_REGIONS", "").replace(",", " ").split()
     if not all(r.isdigit() for r in far_raw):
         raise SettingsError("TILDA_DELIVERY_FAR_REGIONS: коды регионов СДЭК через запятую")
+    if unknown := {int(r) for r in far_raw} - REGION_NAMES.keys():
+        raise SettingsError(f"TILDA_DELIVERY_FAR_REGIONS: нет названий для {sorted(unknown)} в REGION_NAMES")
     return Settings(
         ozon_token=env.get("OZON_DELIVERY_TOKEN", "").strip(),
         ozon_client_id=client_id,

@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlparse
 from tilda_delivery.cdek import Cdek, CdekError
 from tilda_delivery.oauth import STATE_TTL, OAuthError, SellerOAuth
 from tilda_delivery.ozon import Item, OzonDelivery, OzonError, UnknownProduct, summarize
-from tilda_delivery.settings import Settings
+from tilda_delivery.settings import Settings, is_far
 from tilda_delivery.signing import BadQuote, sign, verify
 
 log = logging.getLogger("tilda_delivery")
@@ -248,7 +248,9 @@ class App:
             log.info("расчёт Ozon %s, покупателю %s", result["price"], self.settings.fixed_price)
             result["price"], result["currency"] = self.settings.fixed_price, "RUB"
         city_code = self._city_code(body["city_code"]) if body.get("city_code") is not None else None
-        result["free"] = self._free(self._amount(body), city_code)
+        amount = self._amount(body)
+        # Регион берём у самого пункта: карту можно сдвинуть далеко от выбранного города.
+        result["free"] = self._free_point(amount, point_id) if point_id else self._free(amount, city_code)
         if result["free"]:
             result["price"] = 0
         payload = {
@@ -332,6 +334,15 @@ class App:
         except (ApiError, CdekError):
             return False
         return region is not None and region not in self.settings.far_regions
+
+    def _free_point(self, amount: int, point_id: str) -> bool:
+        if not self.settings.free_from or amount < self.settings.free_from:
+            return False
+        try:
+            points = self.points({"ids": [point_id]})["points"]
+        except OzonError:
+            return False
+        return bool(points) and not is_far(points[0]["address"], self.settings.far_regions)
 
     def cdek_options(self, body: dict) -> dict:
         if not self.settings.signing_ready:
