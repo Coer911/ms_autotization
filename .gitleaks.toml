@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Копия официальной документации МойСклад: пример access_token в ответе API, не настоящий токен"
+paths = ['''^docs/moysklad-api/_general\.md$''']
