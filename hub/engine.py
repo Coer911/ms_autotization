@@ -184,10 +184,14 @@ class Engine:
         if self.ctx.settings.dry_run:
             return []
         out = []
+        limit = self.ctx.settings.worker_batch
         for a in self.automations:
             if a.kind != "order_telegram":
                 continue
+            taken = 0
             for dry in await self.ctx.storage.runs_with_prefix(a.name, "dry:"):
+                if taken >= limit:
+                    break
                 if dry.status != "done":
                     continue
                 live_key = dry.key.removeprefix("dry:")
@@ -196,9 +200,17 @@ class Engine:
                     continue
                 obj = await self.load(dry.entity, dry.entity_id)
                 if obj is None:
+                    started, _ = await self.ctx.storage.try_start(
+                        a.name, live_key, entity=dry.entity, entity_id=dry.entity_id,
+                        label=dry.label or dry.entity_id, lease=self.lease)
+                    if started:
+                        await self.ctx.storage.finish(a.name, live_key, "skipped", "сущность удалена")
+                        out.append(Outcome(a.name, dry.label or dry.entity_id, "skipped", "сущность удалена"))
+                    taken += 1
                     continue
                 event = Event(entity=obj.type, entity_id=obj.id, action="CATCHUP", source="catchup")
                 out.append(await self.execute(a, obj, event, mode="normal", key=live_key))
+                taken += 1
         return out
 
     async def scheduled(self, now: datetime | None = None) -> list[Outcome]:

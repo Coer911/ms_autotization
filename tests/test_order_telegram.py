@@ -243,3 +243,73 @@ async def test_failed_force_retry_still_resends(fake, make_hub):
         await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
     assert [x.status for x in await hub.tick()] == ["done"]
     assert len(hub.channels.messages) == 2
+
+
+async def test_catch_up_skips_deleted_order(fake, make_hub):
+    hub = await make_hub(PARAMS, dry_run=True)
+    _ready(hub)
+    order, _ = _order(fake, "0015")
+    await webhook(hub, fake, "customerorder", order["id"], "dry", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    del fake.db["customerorder"][order["id"]]
+    hub.settings.dry_run = False
+    assert [x.status for x in await hub.tick()] == ["skipped"]
+    before = len(fake.calls)
+    assert await hub.tick() == []
+    assert len(fake.calls) == before
+    assert hub.channels.messages == []
+
+
+async def test_catch_up_respects_worker_batch(fake, make_hub):
+    hub = await make_hub(PARAMS, dry_run=True)
+    _ready(hub)
+    first, _ = _order(fake, "0016")
+    second, _ = _order(fake, "0017")
+    await webhook(hub, fake, "customerorder", first["id"], "a", action="CREATE")
+    await webhook(hub, fake, "customerorder", second["id"], "b", action="CREATE")
+    assert sorted(x.status for x in await hub.tick()) == ["done", "done"]
+    hub.settings.dry_run = False
+    hub.settings.worker_batch = 1
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert len(hub.channels.messages) == 1
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert len(hub.channels.messages) == 2
+
+
+async def test_force_without_chat_retries_after_chat_returns(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    order, _ = _order(fake, "0018")
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    hub.settings.notify_chat = ""
+    hub.settings.alert_chat = ""
+    obj = await hub.engine.load("customerorder", order["id"])
+    failed = await hub.engine.execute(hub.engine.by_name["order_telegram"], obj,
+                                      Event("customerorder", order["id"], "MANUAL"), mode="force")
+    assert failed.status == "failed"
+    _ready(hub)
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert len(hub.channels.messages) == 2
+
+
+async def test_force_retry_rebuilds_text_if_snapshot_was_not_saved(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    order, product = _order(fake, "0019")
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    fake.positions[order["id"]] = []
+    obj = await hub.engine.load("customerorder", order["id"])
+    failed = await hub.engine.execute(hub.engine.by_name["order_telegram"], obj,
+                                      Event("customerorder", order["id"], "MANUAL"), mode="force")
+    assert failed.status == "failed"
+    product["article"] = "NEW-ART"
+    fake.add_order_line(order, product, quantity=1, price_kop=132200)
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    assert [x.status for x in await hub.tick()] == ["done"]
+    assert "NEW-ART" in hub.channels.messages[-1]["text"]
+    assert len(hub.channels.messages) == 2

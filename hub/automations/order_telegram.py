@@ -163,19 +163,21 @@ class OrderTelegram(Automation):
         return (ctx.settings.notify_chat or ctx.settings.alert_chat or "").strip()
 
     async def run(self, obj: Entity, ctx: Context) -> str:
-        chat = self._chat(ctx)
-        if not chat:
-            raise ChannelError("не задан чат: HUB_NOTIFY_CHAT или HUB_ALERT_CHAT")
         key = ctx.run_key(self, self.key(obj, None))
         force = run_mode.get() == "force"
         gen_key = f"order_telegram:gen:{self.name}:{key}"
         if force:
+            # поколение пишем до любых проверок: повтор после сбоя force не должен
+            # принять шаги прошлой отправки за уже сделанные
             gen = uuid4().hex
             await ctx.storage.set(gen_key, gen)
         else:
             gen = await ctx.storage.get(gen_key) or "0"
-        text_key = f"order_telegram:text:{self.name}:{key}"
-        saved = None if force else await ctx.storage.get(text_key)
+        chat = self._chat(ctx)
+        if not chat:
+            raise ChannelError("не задан чат: HUB_NOTIFY_CHAT или HUB_ALERT_CHAT")
+        text_key = f"order_telegram:text:{self.name}:{key}:{gen}"
+        saved = await ctx.storage.get(text_key)
         if saved:
             text = saved
         else:
