@@ -6,18 +6,20 @@
 в повтор, заказ из очереди не пропадает.
 
 После пробного режима заказ, который уже отметился ключом dry:…, досылается
-на ближайшем событии: живой ключ dry-run не занимает.
+на ближайшем тике воркера: живой ключ dry-run не занимает.
 
 Чат — HUB_NOTIFY_CHAT (пусто — HUB_ALERT_CHAT). Токен — TELEGRAM_BOT_TOKEN.
 В МойСклад автоматизация не пишет.
 """
 from __future__ import annotations
 
+from uuid import uuid4
+
 from ..channels import ChannelError
 from ..entities import Entity, money
 from ..events import Event
 from ..moysklad import entity_id
-from . import Automation, Context, register
+from . import Automation, Context, register, run_mode
 
 TELEGRAM_LIMIT = 4096
 
@@ -165,8 +167,15 @@ class OrderTelegram(Automation):
         if not chat:
             raise ChannelError("не задан чат: HUB_NOTIFY_CHAT или HUB_ALERT_CHAT")
         key = ctx.run_key(self, self.key(obj, None))
+        force = run_mode.get() == "force"
+        gen_key = f"order_telegram:gen:{self.name}:{key}"
+        if force:
+            gen = uuid4().hex
+            await ctx.storage.set(gen_key, gen)
+        else:
+            gen = await ctx.storage.get(gen_key) or "0"
         text_key = f"order_telegram:text:{self.name}:{key}"
-        saved = None if ctx.force else await ctx.storage.get(text_key)
+        saved = None if force else await ctx.storage.get(text_key)
         if saved:
             text = saved
         else:
@@ -181,8 +190,8 @@ class OrderTelegram(Automation):
             await ctx.storage.set(text_key, text)
         sent = []
         for i, part in enumerate(split_telegram(text)):
-            step = f"telegram:{i}"
-            if not ctx.force and await ctx.step_done(self, key, step):
+            step = f"telegram:{gen}:{i}"
+            if await ctx.step_done(self, key, step):
                 sent.append(f"telegram {chat}: часть {i + 1} уже ушла")
                 continue
             result = await ctx.channels.telegram_message(chat, part)

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .automations import Automation, Context, Skip, call_wants
+from .automations import Automation, Context, Skip, call_wants, run_mode
 from .entities import TYPES, Entity, from_api
 from .events import Event, merge
 from .moysklad import NotFound
@@ -123,8 +123,11 @@ class Engine:
                 detail = f"повтор после {existing.next_at}"
             return Outcome(a.name, obj.label, "already", detail)
         self.ctx.event = event
-        self.ctx.force = mode == "force"
-        return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
+        token = run_mode.set(mode)
+        try:
+            return await self._run(a, key, obj.label, lambda: a.run(obj, self.ctx))
+        finally:
+            run_mode.reset(token)
 
     async def _run(self, a: Automation, key: str, label: str, work) -> Outcome:
         storage = self.ctx.storage
@@ -174,6 +177,28 @@ class Engine:
                 continue
             event = Event(entity=obj.type, entity_id=obj.id, action="RETRY", source="retry")
             out.append(await self.execute(a, obj, event, mode="retry", key=run.key))
+        return out
+
+    async def catch_up_live(self) -> list[Outcome]:
+        """После HUB_DRY_RUN=0 дослать заказы, которые отметились только ключом dry:…."""
+        if self.ctx.settings.dry_run:
+            return []
+        out = []
+        for a in self.automations:
+            if a.kind != "order_telegram":
+                continue
+            for dry in await self.ctx.storage.runs_with_prefix(a.name, "dry:"):
+                if dry.status != "done":
+                    continue
+                live_key = dry.key.removeprefix("dry:")
+                live = await self.ctx.storage.run(a.name, live_key)
+                if live and live.status in ("done", "skipped", "dead", "running", "failed"):
+                    continue
+                obj = await self.load(dry.entity, dry.entity_id)
+                if obj is None:
+                    continue
+                event = Event(entity=obj.type, entity_id=obj.id, action="CATCHUP", source="catchup")
+                out.append(await self.execute(a, obj, event, mode="normal", key=live_key))
         return out
 
     async def scheduled(self, now: datetime | None = None) -> list[Outcome]:

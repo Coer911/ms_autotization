@@ -176,8 +176,6 @@ async def test_dry_run_order_is_sent_after_going_live(fake, make_hub):
     assert [x.status for x in await hub.tick()] == ["done"]
     assert hub.channels.messages == []
     hub.settings.dry_run = False
-    fake.set_state("customerorder", order["id"], "Подтверждён")
-    await webhook(hub, fake, "customerorder", order["id"], "live", action="UPDATE")
     assert [x.status for x in await hub.tick()] == ["done"]
     assert len(hub.channels.messages) == 1
     assert product["article"] in hub.channels.messages[0]["text"]
@@ -227,4 +225,21 @@ async def test_force_run_sends_again(fake, make_hub):
     again = await hub.engine.execute(hub.engine.by_name["order_telegram"], obj,
                                      Event("customerorder", order["id"], "MANUAL"), mode="force")
     assert again.status == "done"
+    assert len(hub.channels.messages) == 2
+
+
+async def test_failed_force_retry_still_resends(fake, make_hub):
+    hub = await make_hub(PARAMS)
+    _ready(hub)
+    order, _ = _order(fake, "0014")
+    await webhook(hub, fake, "customerorder", order["id"], "r", action="CREATE")
+    assert [x.status for x in await hub.tick()] == ["done"]
+    hub.channels.fail["telegram"] = 1
+    obj = await hub.engine.load("customerorder", order["id"])
+    failed = await hub.engine.execute(hub.engine.by_name["order_telegram"], obj,
+                                      Event("customerorder", order["id"], "MANUAL"), mode="force")
+    assert failed.status == "failed"
+    async with hub.storage._tx() as conn:
+        await conn.execute(runs.update().values(next_at="2000-01-01T00:00:00Z"))
+    assert [x.status for x in await hub.tick()] == ["done"]
     assert len(hub.channels.messages) == 2
